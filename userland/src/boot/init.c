@@ -1000,6 +1000,11 @@ main(int argc, char **argv, char **envp)
 		return 0;
 	}
 
+#ifdef SONGYUAN_PORT
+    { const char *epoch=boot_arg("songyuan_epoch");
+      if(epoch) { struct timeval tv={.tv_sec=(long)parse_number(epoch,10),.tv_usec=0};settimeofday(&tv,NULL); }
+    }
+#endif
 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
 	setup_disk_dev_nodes();
 	{
@@ -1016,12 +1021,14 @@ main(int argc, char **argv, char **envp)
 	 * (mkcameraresources.py). The image holds the whole directory: NSBundle lists a directory to
 	 * find a resource in it, and a union mount lists only its upper layer.
 	 */
+#ifndef SONGYUAN_PORT
 	if (mount("bindfs", "/System/Library/PrivateFrameworks/CMCapture.framework/V57", MNT_RDONLY,
 	    (void *)in_image("/lib/CMCaptureResources/V57")) != 0) {
 		printf("init: camera resource mount failed: %s\n", strerror(errno));
 		reboot(RB_HALT);
 		return 1;
 	}
+#endif
 	show_system();
 	if (!mount_writable()) {
 		printf("init: data volume mount failed; stopping before launchd\n");

@@ -596,3 +596,5 @@ puts(const char *s)
 {
 	return printf("%s\n", s);
 }
+
+int settimeofday(const struct timeval *tv,const void *tz) { return (int)SC(SYS_settimeofday,tv,tz,0,0,0,0); }

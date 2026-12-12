@@ -202,7 +202,11 @@ var_is_apfs(void)
 	if (sysctlbyname("kern.annibale.darwin_var_bytes", &var_bytes, &len, NULL, 0) != 0 || var_bytes == 0) {
 		return boot_arg("root_apfs") != NULL ? -1 : 0;
 	}
-	fd = open("/dev/rdisk1s2", O_RDONLY, 0);
+	#ifdef SONGYUAN_PORT
+    fd = open("/dev/rufs_darwin_var", O_RDONLY, 0);
+#else
+    fd = open("/dev/rdisk1s2", O_RDONLY, 0);
+#endif
 	if (fd >= 0) {
 		is = pread(fd, blk, sizeof(blk), 0) == (ssize_t)sizeof(blk) && memcmp(blk + 32, "NXSB", 4) == 0;
 		close(fd);
@@ -281,7 +285,7 @@ static int var_on_flash;                /* this boot: /private/var is the APFS d
 static int
 mount_writable(void)
 {
-	static char skeleton[16384];
+	static char skeleton[131072];
 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
 	int ok = 0, kind, fd, made = 0, files = 0;
@@ -289,9 +293,18 @@ mount_writable(void)
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	kind = var_is_apfs();
+	#ifdef SONGYUAN_PORT
+    kind = boot_arg("songyuan_persistent_data") ? var_is_apfs() : 0;
+    if (boot_arg("songyuan_persistent_data") && kind<=0) { printf("Data missing or invalid; refusing format/fallback\n"); return 0; }
+#else
+    kind = var_is_apfs();
+#endif
 	if (kind > 0) {
+		#ifdef SONGYUAN_PORT
+        ok = var_on_flash = mount("apfs", "/private/var", 0, (void *)"/dev/ufs_darwin_var") == 0;
+#else
 		ok = var_on_flash = mount("apfs", "/private/var", 0, (void *)"/dev/disk1s2") == 0;
+#endif
 		if (ok) {
 			printf("  mounted the APFS data volume on /private/var (/dev/disk1s2)\n");
 		} else {
@@ -312,7 +325,7 @@ mount_writable(void)
 	}
 
 	/* the directories of the data volume, as listed in the template that ships with iOS (ios26/full-system.py) */
-	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+	if (read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton)) < 0) return 0;
 	for (char *line = skeleton; ok && *line;) {
 		char *end = strchr(line, '\n'), *f[6];
 		int count;
@@ -349,6 +362,15 @@ mount_writable(void)
 		}
 		line = end + 1;
 	}
+#ifdef SONGYUAN_PORT
+    /* Stock 23G90 /private/var/Keychains is uid 64, gid 0, mode 0755.
+     * securityd runs as uid 64 and must create its database on retained Data. */
+    if (ok && (chown("/private/var/Keychains",64,0)!=0 ||
+        chmod("/private/var/Keychains",0755)!=0)) {
+        printf("Keychains ownership repair failed: %s\n",strerror(errno));
+        return 0;
+    }
+#endif
 	/*
 	 * logd takes a log directory without this marker for one left by an
 	 * older system, to be converted by logd_helper; these are brand new.
@@ -632,6 +654,23 @@ mount_cryptex(const char *name, const char *container, const char *flashdev)
 	check(1, what);
 }
 
+#ifdef SONGYUAN_PORT
+static int songyuan_cache_aliases(void)
+{
+    const char *from="/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld";
+    const char *targets[]={"/System/Library/Caches/com.apple.dyld","/System/Library/dyld"};
+    char magic[16];int fd=open("/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",O_RDONLY,0);
+    if(fd<0) return 0;
+    ssize_t n=read(fd,magic,sizeof(magic));close(fd);
+    if(n!=16 || memcmp(magic,"dyld_v1",7)!=0) return 0;
+    if(!mount_dir("/System/Library/Caches")) return 0;
+    for(unsigned i=0;i<sizeof(targets)/sizeof(targets[0]);i++)
+        if(!mount_dir(targets[i]) || !bind_dir(from,targets[i])) return 0;
+    printf("songyuan: SystemOS arm64e cache verified; canonical readonly aliases bound\n");
+    return 1;
+}
+#endif
+
 static int
 flash_root(const char *dev)
 {
@@ -746,8 +785,18 @@ flash_root(const char *dev)
 	 * the flash -- darwin, where Apple's images lie as they are after the iOS volume (containers 1 and 2
 	 * of the root's own device).
 	 */
-	mount_cryptex("OS", ",c=1", devpath);
-	mount_cryptex("App", ",c=2", devpath);
+	#ifdef SONGYUAN_PORT
+    if (strcmp(dev,"ufs_root_os") != 0) return 0;
+    const char *how;
+    int sy_mount=attach_cryptex("/private/preboot/Cryptexes/OS", "/dev/ufs_root_systemos", &how);
+    if(sy_mount) printf("songyuan: SystemOS attach: %s\n",strerror(errno));
+    check(sy_mount==0,
+          "SHNGROOT SystemOS read-only cryptex");
+    check(songyuan_cache_aliases(),"SystemOS shared-cache aliases");
+#else
+    mount_cryptex("OS", ",c=1", devpath);
+    mount_cryptex("App", ",c=2", devpath);
+#endif
 	check(bind_dir("/private/preboot/annibale", "/annibale"), "this image back on /annibale");
 	if (failures != before) {
 		return 0;

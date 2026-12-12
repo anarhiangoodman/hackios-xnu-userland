@@ -188,6 +188,21 @@ def main():
         subprocess.run(compiler + ["-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                                    str(c_file), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
+        port_header = HEADER.replace('if (scenario == THREE_CONTAINERS && strstr((char *)data, "ufs_darwin")) {',
+            'if (!strcmp((char *)data,"/dev/ufs_root_systemos")) { if(scenario==MISSING_CRYPTEX) { errno=EIO;return -1; } assert(flags==MNT_RDONLY);')
+        port_header = port_header.replace('    (void)p;\n    (void)f;\n    errno = ENOENT;',
+            '    (void)f;\n    if(strstr(p,"dyld_shared_cache_arm64e")) return 7;\n    errno = ENOENT;')
+        port_header += r"""
+static ssize_t cache_read(int fd,void *buf,size_t n) { assert(fd==7 && n==16);memset(buf,0,n);memcpy(buf,"dyld_v1",7);return n; }
+static int cache_close(int fd) { assert(fd==7);return 0; }
+#define read cache_read
+#define close cache_close
+"""
+        port_main = TEST_MAIN.replace('flash_root("ufs_darwin")','flash_root("ufs_root_os")').replace('assert(cryptexes == 2)','assert(cryptexes == 1)').replace('PASS: seven flash_root scenarios','PASS: seven songyuan SHNGROOT flash_root scenarios')
+        c_file.write_text('#define SONGYUAN_PORT 1\n'+port_header+source[start:end]+mounts[mount_start:mount_end]+port_main)
+        subprocess.run(compiler + ["-Wall", "-Wextra", "-Werror", "-Wno-unused-function",str(c_file),"-o",str(binary)],check=True)
+        subprocess.run([str(binary)],check=True)
+
 
 
 if __name__ == "__main__":

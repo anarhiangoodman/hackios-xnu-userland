@@ -24,6 +24,7 @@ PRELUDE = r'''
 #include <unistd.h>
 #define RB_HALT 8
 #define reboot fake_reboot
+static int var_on_flash;
 static int mount_error, checks, failures, skeleton_reads, restores, processes, rc_runs, halts;
 static int var_apfs, apfs_mounts, ramfs_mounts, raw_open, cam_vol_unlinks, mg_cache_unlinks;
 static unsigned long long var_bytes = 104ULL << 30;
@@ -117,6 +118,7 @@ static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *
 #define _exit(...) unexpected()
 '''
 STUBS = r'''
+static void baseband_images(void) {}
 static void show_system(void) {}
 static void restore_var(void) { restores++; }
 static void test_files(void) {}
@@ -199,6 +201,22 @@ def main():
                       + function(mounts, 'static int\nmount_writable(void)'))
     startup = init[init.index('\tshow_system();'):]
     source = PRELUDE + mount_function + STUBS + '\nstatic int startup(void) {\n' + startup + SCENARIOS
+    ram_scenarios = r"""
+int main(void) {
+    for(int fail=0;fail<=1;fail++) {
+        mount_error=fail?EIO:0;var_bytes=104ULL<<30;var_apfs=1;
+        checks=failures=skeleton_reads=restores=processes=rc_runs=halts=0;
+        apfs_mounts=ramfs_mounts=0;
+        int result=startup();
+        assert(halts==1 && !raw_open && !apfs_mounts && ramfs_mounts==1);
+        if(fail) assert(result==1 && !skeleton_reads && !restores && !rc_runs);
+        else assert(result==0 && skeleton_reads==1 && restores==1 && rc_runs==1);
+    }
+    puts("PASS: songyuan RAM Data success/failure; no persistent-device probe or mount");
+    return 0;
+}
+"""
+    ram_source = '#define SONGYUAN_PORT 1\n'+PRELUDE+mount_function+STUBS+'\nstatic int startup(void) {\n'+startup+ram_scenarios
     compiler = shlex.split(os.environ.get('CC', 'clang'))
     mutations = {
         'mount failure falls through to seed': ('\tif (!ok) {\n\t\treturn 0;\n\t}', ''),
@@ -208,14 +226,14 @@ def main():
     }
     with tempfile.TemporaryDirectory(prefix='init-data-mount-') as temporary:
         cfile, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
-        for name, replacement in [('production', None), *mutations.items()]:
-            content = source
+        for name, replacement in [('production', None), *mutations.items(), ('songyuan RAM-only',None)]:
+            content = ram_source if name=="songyuan RAM-only" else source
             if replacement:
                 before, after = replacement
                 assert content.count(before) == 1, name
                 content = content.replace(before, after)
             cfile.write_text(content)
-            subprocess.run(compiler + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-variable',
+            subprocess.run(compiler + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-variable','-Wno-unused-function',
                                        str(cfile), '-o', str(binary)], check=True)
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             if replacement:
