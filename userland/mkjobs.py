@@ -296,11 +296,28 @@ startup_triggers = ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInt
 os.makedirs(dest, exist_ok=True)
 for label in labels:
     path = f'{src}/{label}.plist'
-    is_angel = not os.path.isfile(path)
-    if is_angel:
-        path = f'{angels}/{label}.plist'
-    with open(path, 'rb') as f:
-        job = normalize_job_plist(plistlib.load(f), FEATURE_FLAGS)
+    is_angel = False
+    if not os.path.isfile(path):
+        angel_path = f'{angels}/{label}.plist'
+        if os.path.isfile(angel_path):
+            path, is_angel = angel_path, True
+        else:
+            # iOS 26 has cache-only jobs (notably com.apple.dmd). Their
+            # executables exist although no standalone plist is shipped.
+            cache_path = f'{src_root}/System/Library/xpc/launchd.plist'
+            with open(cache_path, 'rb') as f:
+                stock_jobs = plistlib.load(f).get('LaunchDaemons', {})
+            matches = [j for j in stock_jobs.values() if j.get('Label') == label]
+            if len(matches) != 1:
+                raise ValueError(f'{label}: expected one stock cache job, found {len(matches)}')
+            job = normalize_job_plist(matches[0], FEATURE_FLAGS)
+            program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
+            if job.get('Disabled') is True or not job.get('MachServices') or not present(program):
+                raise ValueError(f'{label}: stock cache job disabled, has no service, or executable missing')
+            print(f'  cache-only job {label}: {cache_path}')
+    if os.path.isfile(path):
+        with open(path, 'rb') as f:
+            job = normalize_job_plist(plistlib.load(f), FEATURE_FLAGS)
     if is_angel:
         for key in startup_triggers:
             job.pop(key, None)

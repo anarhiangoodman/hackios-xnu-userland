@@ -38,6 +38,12 @@ INC_FLAGS = [
 ]
 
 TARGETS = [
+    {
+        "name": "songyuan-setup-prefs",
+        "type": "exe",
+        "sources": ["src/apps/songyuan_setup_prefs.m"],
+        "flags": ["-fobjc-arc", "-Os", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation"],
+    },
     # 1. input26-service & system shims
     {
         "name": "input26-service",
