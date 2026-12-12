@@ -55,7 +55,11 @@ static int fake_lstat(const char *path, struct stat *st) {
 }
 static int no_package(const char *path, struct stat *st) { (void)path; (void)st; return -1; }
 static int fake_chmod(const char *path, int mode) {
+    if (!strcmp(path, "/private/var/Keychains")) { assert(mode == 0755); return 0; }
     assert(!strcmp(path, "/dev/console") && mode == 0666); return 0;
+}
+static int fake_chown(const char *path, unsigned uid, unsigned gid) {
+    assert(!strcmp(path, "/private/var/Keychains") && uid == 64 && gid == 0); return 0;
 }
 static int fake_unlink(const char *path) {
     if (!strcmp(path, "/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist") ||
@@ -103,7 +107,7 @@ static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *
 #define stat(p, s) no_package(p, s)
 #define chmod fake_chmod
 #define mkdir(...) unexpected()
-#define chown(...) unexpected()
+#define chown fake_chown
 #define copy_file(...) unexpected()
 #define open fake_open
 #define pread fake_pread
