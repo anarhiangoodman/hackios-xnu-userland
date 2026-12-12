@@ -261,10 +261,65 @@ replace(const char *class_name, const char *selector, IMP with, void *original)
     replace_in(NO, class_name, selector, with, original);
 }
 
+/* Reference: hchyhchyxh/hakios-arm64e-xuanwu at 45fec237, inject26.c:
+ * a fresh Data store can precede ExtensionKit registration. Retry the native
+ * provider/update path, without raw ivar offsets or synthetic configurations.
+ * Explicit boot argument only; bounded, and never overwrite an existing poster.
+ */
+extern int sb26_boot_arg_present(const char *wanted);
+static BOOL pb26_responds(id object, const char *name)
+{
+    return object && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object,
+        sel_registerName("respondsToSelector:"), sel_registerName(name));
+}
+static void pb26_retry_extensions(unsigned attempt)
+{
+    Class glue = objc_getClass("PBFPosterExtensionDataStoreXPCServiceGlue");
+    if (!pb26_responds((id)glue, "sharedInstance")) return;
+    id shared = ((id (*)(id, SEL))objc_msgSend)((id)glue, sel_registerName("sharedInstance"));
+    if (!pb26_responds(shared, "_dataStoreWithError:")) return;
+    id error = nil;
+    id store = ((id (*)(id, SEL, id *))objc_msgSend)(shared, sel_registerName("_dataStoreWithError:"), &error);
+    if (!store || error || !pb26_responds(store, "knownExtensions") ||
+        !pb26_responds(store, "extensionProvider")) {
+        fprintf(stderr, "pb26 recovery: store unavailable, error %.200s\n", text_of(error));
+        return;
+    }
+    id known = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("knownExtensions"));
+    unsigned long count = pb26_responds(known, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(known, sel_registerName("count")) : 0;
+    fprintf(stderr, "pb26 recovery: attempt %u known extensions %lu\n", attempt, count);
+    if (count || attempt >= 3 || !pb26_responds(store, "updateExtensionsAndNotifyWhenComplete:")) return;
+    id provider = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("extensionProvider"));
+    if (!provider) {
+        if (!pb26_responds(store, "_setupExtensionProvider")) return;
+        ((void (*)(id, SEL))objc_msgSend)(store, sel_registerName("_setupExtensionProvider"));
+    }
+    ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(store,
+        sel_registerName("updateExtensionsAndNotifyWhenComplete:"), ^{
+            fprintf(stderr, "pb26 recovery: native extension refresh completed\n");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
+                dispatch_get_main_queue(), ^{ pb26_retry_extensions(attempt + 1); });
+        });
+}
+static void pb26_install_extension_retry(void)
+{
+    if (!sb26_boot_arg_present("songyuan_poster_recover=1")) return;
+    Class dict = objc_getClass("NSDictionary");
+    id version = ((id (*)(id, SEL, id))objc_msgSend)((id)dict,
+        sel_registerName("dictionaryWithContentsOfFile:"), (id)CFSTR("/System/Library/CoreServices/SystemVersion.plist"));
+    id build = ((id (*)(id, SEL, id))objc_msgSend)(version, sel_registerName("objectForKey:"), (id)CFSTR("ProductBuildVersion"));
+    if (!build || !((BOOL (*)(id, SEL, id))objc_msgSend)(build, sel_registerName("isEqualToString:"), (id)CFSTR("23G90"))) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC),
+        dispatch_get_main_queue(), ^{ pb26_retry_extensions(0); });
+    fprintf(stderr, "pb26 recovery: bounded native provider retry enabled for 23G90\n");
+}
+
 __attribute__((constructor)) static void
 install_posterboard(void)
 {
     if (!getprogname() || strcmp(getprogname(), "PosterBoard")) return;
+    pb26_install_extension_retry();
     replace("NSError", "initWithDomain:code:userInfo:", (IMP)logged_error_init, &error_init);
     replace("PBFPosterExtensionDataStore",
         "initWithURL:runtimeAssertionProvider:extensionProvider:observer:wasMigrationJustPerformed:"
