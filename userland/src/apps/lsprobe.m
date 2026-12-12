@@ -320,6 +320,21 @@ probe_files(unsigned long seconds)
 
 	say("lsprobe t=%lu poster_stores=%ld first=%s poster_stores_ios16=%ld", seconds, stores,
 	    stores > 0 ? store : "-", older);
+	/* The 23G90 shared mobile store need not live in an app container. */
+	const char *shared = "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore";
+	say("lsprobe t=%lu poster_shared_entries=%ld", seconds, count_entries(shared));
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *sharedPath = [NSString stringWithUTF8String:shared];
+	NSArray *versions = [fm contentsOfDirectoryAtPath:sharedPath error:NULL];
+	for (NSString *version in versions) {
+		if (version.length == 0 || version.length > 8 || [version rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location != NSNotFound) continue;
+		NSString *base = [sharedPath stringByAppendingPathComponent:version];
+		NSArray *extensions = [fm contentsOfDirectoryAtPath:[base stringByAppendingPathComponent:@"Extensions"] error:NULL];
+		NSDictionary *attrs = [fm attributesOfItemAtPath:[base stringByAppendingPathComponent:@"PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3"] error:NULL];
+		say("lsprobe t=%lu poster_shared_version=%s extensions=%lu database_bytes=%llu", seconds,
+		    version.UTF8String, (unsigned long)extensions.count, [attrs[NSFileSize] unsignedLongLongValue]);
+	}
+
 	say("lsprobe t=%lu iconstate_age=%ld icondomain_age=%ld",
 	    seconds,
 	    written_age("/private/var/mobile/Library/SpringBoard/IconState.plist"),
