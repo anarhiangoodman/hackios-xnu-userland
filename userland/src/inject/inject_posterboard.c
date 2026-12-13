@@ -401,30 +401,7 @@ pb26_prewarm(void *context)
     });
 }
 
-/* 23G90 ExtensionFoundation caches this preference on first use. The
- * service-based path uses the system ExtensionKit query and its normal filters. */
-extern bool _os_feature_enabled_impl(const char *domain, const char *feature);
-
-static bool
-pb26_extension_feature(const char *domain, const char *feature)
-{
-    if (domain && feature && !strcmp(domain, "ExtensionKit") &&
-        !strcmp(feature, "prefer_inprocess_discovery") && getprogname() &&
-        !strcmp(getprogname(), "PosterBoard") && pb26_recovery_enabled()) {
-        static unsigned reported;
-        if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
-            fprintf(stderr, "pb26 recovery: selecting service-based ExtensionKit discovery\n");
-        return false;
-    }
-    return _os_feature_enabled_impl(domain, feature);
-}
-
-__attribute__((used, section("__DATA,__interpose"))) static const struct {
-    const void *replacement;
-    const void *original;
-} pb26_feature_interposer = {
-    (const void *)pb26_extension_feature, (const void *)_os_feature_enabled_impl,
-};
+/* Trace ExtensionKit queries executed by PosterBoard without mutating results. */
 
 static id (*pb26_execute_queries)(id, SEL, id);
 
