@@ -360,23 +360,91 @@ static void pb26_retry_extensions(void *context)
             pb26_schedule_retry(attempt + 1);
         });
 }
-static void pb26_install_extension_retry(void)
+static BOOL pb26_recovery_enabled(void)
 {
-    if (!sb26_boot_arg_present("songyuan_poster_recover=1")) return;
+    if (!sb26_boot_arg_present("songyuan_poster_recover=1")) return NO;
     Class dict = objc_getClass("NSDictionary");
     id version = ((id (*)(id, SEL, id))objc_msgSend)((id)dict,
         sel_registerName("dictionaryWithContentsOfFile:"), (id)CFSTR("/System/Library/CoreServices/SystemVersion.plist"));
     id build = ((id (*)(id, SEL, id))objc_msgSend)(version, sel_registerName("objectForKey:"), (id)CFSTR("ProductBuildVersion"));
-    if (!build || !((BOOL (*)(id, SEL, id))objc_msgSend)(build, sel_registerName("isEqualToString:"), (id)CFSTR("23G90"))) return;
-    pb26_schedule_retry(0);
-    fprintf(stderr, "pb26 recovery: bounded native provider and empty lock role recovery enabled for 23G90\n");
+    return build && ((BOOL (*)(id, SEL, id))objc_msgSend)(build,
+        sel_registerName("isEqualToString:"), (id)CFSTR("23G90"));
+}
+
+/* Prewarm via the native client so PosterBoard gets the same role setup
+ * request that the normal SpringBoard wallpaper lifecycle sends. */
+static void
+pb26_prewarm(void *context)
+{
+    (void)context;
+    Class cls = objc_getClass("PRSService");
+    SEL prewarm = sel_registerName("prewarmWithCompletion:");
+    Method method = cls ? class_getInstanceMethod(cls, prewarm) : NULL;
+    char result[8] = "";
+    char callback[8] = "";
+    if (method) {
+        method_getReturnType(method, result, sizeof(result));
+        method_getArgumentType(method, 2, callback, sizeof(callback));
+    }
+    if (!method || method_getNumberOfArguments(method) != 3 ||
+        strcmp(result, "v") || strcmp(callback, "@?")) {
+        fprintf(stderr, "pb26 recovery: PRSService prewarm ABI unavailable\n");
+        return;
+    }
+    id allocated = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id service = ((id (*)(id, SEL))objc_msgSend)(allocated, sel_registerName("init"));
+    if (!service) return;
+    fprintf(stderr, "pb26 recovery: requesting native SpringBoard prewarm\n");
+    ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(service, prewarm, ^{
+        fprintf(stderr, "pb26 recovery: native SpringBoard prewarm answered\n");
+        ((void (*)(id, SEL))objc_msgSend)(service, sel_registerName("release"));
+    });
+}
+
+static id (*pb26_execute_queries)(id, SEL, id);
+
+static id
+pb26_trace_queries(id self, SEL selector, id queries)
+{
+    id result = pb26_execute_queries(self, selector, queries);
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
+        unsigned long count = pb26_responds(result, "count") ?
+            ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+        fprintf(stderr, "pb26 recovery: ExtensionKit query %.300s result count=%lu\n", text_of(queries), count);
+    }
+    return result;
 }
 
 __attribute__((constructor)) static void
 install_posterboard(void)
 {
-    if (!getprogname() || strcmp(getprogname(), "PosterBoard")) return;
-    pb26_install_extension_retry();
+    const char *program = getprogname();
+    if (!program) return;
+    if (!strcmp(program, "SpringBoard")) {
+        if (pb26_recovery_enabled())
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC),
+                dispatch_get_main_queue(), NULL, pb26_prewarm);
+        return;
+    }
+    if (strcmp(program, "PosterBoard")) return;
+    if (pb26_recovery_enabled()) {
+        Class controller = objc_getClass("_EXQueryController");
+        Method method = controller ? class_getClassMethod(controller, sel_registerName("executeQueries:")) : NULL;
+        char result[8] = "";
+        char argument[8] = "";
+        if (method) {
+            method_getReturnType(method, result, sizeof(result));
+            method_getArgumentType(method, 2, argument, sizeof(argument));
+        }
+        if (method && method_getNumberOfArguments(method) == 3 && result[0] == '@' && argument[0] == '@') {
+            pb26_execute_queries = (id (*)(id, SEL, id))method_setImplementation(method, (IMP)pb26_trace_queries);
+        }
+        fprintf(stderr, "pb26 recovery: ExtensionKit query trace %s\n",
+            pb26_execute_queries ? "installed" : "unavailable");
+        pb26_schedule_retry(0);
+        fprintf(stderr, "pb26 recovery: bounded native provider and empty lock role recovery enabled for 23G90\n");
+    }
     replace("NSError", "initWithDomain:code:userInfo:", (IMP)logged_error_init, &error_init);
     replace("PBFPosterExtensionDataStore",
         "initWithURL:runtimeAssertionProvider:extensionProvider:observer:wasMigrationJustPerformed:"
