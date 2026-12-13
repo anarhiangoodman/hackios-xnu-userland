@@ -401,6 +401,31 @@ pb26_prewarm(void *context)
     });
 }
 
+/* 23G90 ExtensionFoundation caches this preference on first use. The
+ * service-based path uses the system ExtensionKit query and its normal filters. */
+extern bool _os_feature_enabled_impl(const char *domain, const char *feature);
+
+static bool
+pb26_extension_feature(const char *domain, const char *feature)
+{
+    if (domain && feature && !strcmp(domain, "ExtensionKit") &&
+        !strcmp(feature, "prefer_inprocess_discovery") && getprogname() &&
+        !strcmp(getprogname(), "PosterBoard") && pb26_recovery_enabled()) {
+        static unsigned reported;
+        if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "pb26 recovery: selecting service-based ExtensionKit discovery\n");
+        return false;
+    }
+    return _os_feature_enabled_impl(domain, feature);
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+    const void *replacement;
+    const void *original;
+} pb26_feature_interposer = {
+    (const void *)pb26_extension_feature, (const void *)_os_feature_enabled_impl,
+};
+
 static id (*pb26_execute_queries)(id, SEL, id);
 
 static id
@@ -411,7 +436,12 @@ pb26_trace_queries(id self, SEL selector, id queries)
     if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
         unsigned long count = pb26_responds(result, "count") ?
             ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
-        fprintf(stderr, "pb26 recovery: ExtensionKit query %.300s result count=%lu\n", text_of(queries), count);
+        if (pb26_responds(queries, "firstObject")) {
+            id first = ((id (*)(id, SEL))objc_msgSend)(queries, sel_registerName("firstObject"));
+            id point = pb26_responds(first, "extensionPointIdentifier") ?
+                ((id (*)(id, SEL))objc_msgSend)(first, sel_registerName("extensionPointIdentifier")) : nil;
+            fprintf(stderr, "pb26 recovery: ExtensionKit point %.100s result count=%lu\n", text_of(point), count);
+        }
     }
     return result;
 }
