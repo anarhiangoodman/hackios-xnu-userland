@@ -786,14 +786,15 @@ probe(unsigned long seconds)
 	say("lsprobe probe t=%lu done", seconds);
 }
 
-/* Dedicated query, independent of the all-applications dump and its output cap.
- * The selector is present in 23G90 CoreServices. NSInvocation checks the actual
- * runtime signature before sending a class method with one object argument. */
+/* Dedicated read-only lookup through the workspace, not a proxy factory.
+ * 23G90 CoreServices exports this selector. Validate its live ABI before use;
+ * unsupported API and a successful empty query are different outcomes. */
 static int wallpaper_registry(void)
 {
     @autoreleasepool {
-        void *framework=dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
-        if (!framework) { say("wallpaper_registry framework=unavailable");return 1; }
+        if (!dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY)) {
+            say("wallpaper_registry framework=unavailable");return 1;
+        }
         NSString *path=@"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex";
         NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
         NSString *identifier=info[@"CFBundleIdentifier"];
@@ -802,22 +803,44 @@ static int wallpaper_registry(void)
             info!=nil,exists([[path stringByAppendingPathComponent:@"MercuryPosterExtension"] fileSystemRepresentation]),
             utf8(identifier),utf8(attributes[@"EXExtensionPointIdentifier"]));
         if (![identifier isEqualToString:@"com.apple.MercuryPoster"])return 1;
-        Class cls=NSClassFromString(@"LSPlugInKitProxy");
-        SEL selector=NSSelectorFromString(@"plugInKitProxyForIdentifier:");
-        NSMethodSignature *signature=[cls methodSignatureForSelector:selector];
-        if (!signature || signature.numberOfArguments!=3 || strcmp(signature.methodReturnType,@encode(id)) ||
-            strcmp([signature getArgumentTypeAtIndex:2],@encode(id))) {
-            say("wallpaper_registry proxy_api=unavailable-or-signature-mismatch");return 1;
+        Class cls=NSClassFromString(@"LSApplicationWorkspace");
+        SEL factory=NSSelectorFromString(@"defaultWorkspace");
+        if (![cls respondsToSelector:factory]) {
+            say("wallpaper_registry workspace=unavailable");return 1;
         }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id workspace=[cls performSelector:factory];
+#pragma clang diagnostic pop
+        SEL selector=NSSelectorFromString(@"pluginsWithIdentifiers:protocols:version:");
+        NSMethodSignature *signature=[workspace methodSignatureForSelector:selector];
+        const char *resultType=signature?signature.methodReturnType:NULL;
+        BOOL valid=signature && signature.numberOfArguments==5 && resultType && resultType[0]=='@' &&
+            resultType[1]!='?' && signature.methodReturnLength==sizeof(id);
+        for (NSUInteger n=2;valid && n<5;n++) {
+            const char *type=[signature getArgumentTypeAtIndex:n];
+            valid=type && type[0]=='@' && type[1]!='?';
+        }
+        say("wallpaper_registry workspace=%d selector=%d arguments=%lu abi=%s",workspace!=nil,
+            [workspace respondsToSelector:selector],(unsigned long)(signature?signature.numberOfArguments:0),
+            valid?"verified":"unavailable-or-mismatch");
+        if (!valid)return 1;
         NSInvocation *invocation=[NSInvocation invocationWithMethodSignature:signature];
-        invocation.target=cls;invocation.selector=selector;
-        id argument=identifier;[invocation setArgument:&argument atIndex:2];
+        invocation.target=workspace;invocation.selector=selector;
+        id identifiers=@[identifier],protocols=@[],version=nil;
+        [invocation setArgument:&identifiers atIndex:2];
+        [invocation setArgument:&protocols atIndex:3];
+        [invocation setArgument:&version atIndex:4];
         say("wallpaper_registry query=begin");
         @try {
             [invocation invoke];__unsafe_unretained id answer=nil;[invocation getReturnValue:&answer];
-            say("wallpaper_registry proxy=%s",answer?"registered":"absent");
-            if (answer) say("wallpaper_registry proxy_detail=%s",utf8([answer description]));
-            return answer?0:1;
+            if (![answer isKindOfClass:[NSArray class]]) {
+                say("wallpaper_registry query=invalid-result");return 1;
+            }
+            say("wallpaper_registry query=complete count=%lu",(unsigned long)[answer count]);
+            for (id proxy in [answer subarrayWithRange:NSMakeRange(0,MIN((NSUInteger)8,[answer count]))])
+                say("wallpaper_registry proxy_detail=%s",utf8([proxy description]));
+            return [answer count]?0:1;
         } @catch(NSException *exception) {
             say("wallpaper_registry exception=%s",utf8(exception.name));return 1;
         }
