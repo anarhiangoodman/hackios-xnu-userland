@@ -272,6 +272,26 @@ static BOOL pb26_responds(id object, const char *name)
     return object && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object,
         sel_registerName("respondsToSelector:"), sel_registerName(name));
 }
+/* Report native role state only. Do not manufacture a replacement wallpaper
+ * or overwrite a user's role while diagnosing late ExtensionKit registration. */
+static void pb26_report_roles(id store)
+{
+    Class cls=objc_getClass("PBFPosterExtensionDataStore");
+    if (!pb26_responds((id)cls,"supportedRoles") ||
+        !pb26_responds(store,"posterConfigurationsForRole:error:")) return;
+    id roles=((id (*)(id,SEL))objc_msgSend)((id)cls,sel_registerName("supportedRoles"));
+    if (!pb26_responds(roles,"allObjects")) return;
+    roles=((id (*)(id,SEL))objc_msgSend)(roles,sel_registerName("allObjects"));
+    if (!pb26_responds(roles,"count") || !pb26_responds(roles,"objectAtIndex:")) return;
+    unsigned long count=((unsigned long (*)(id,SEL))objc_msgSend)(roles,sel_registerName("count"));
+    for (unsigned long i=0;i<count && i<8;i++) {
+        id role=((id (*)(id,SEL,unsigned long))objc_msgSend)(roles,sel_registerName("objectAtIndex:"),i);
+        id error=nil;
+        id posters=((id (*)(id,SEL,id,id *))objc_msgSend)(store,sel_registerName("posterConfigurationsForRole:error:"),role,&error);
+        unsigned long n=pb26_responds(posters,"count")?((unsigned long (*)(id,SEL))objc_msgSend)(posters,sel_registerName("count")):0;
+        fprintf(stderr,"pb26 recovery: role %.100s configurations=%lu error=%.200s\n",text_of(role),n,text_of(error));
+    }
+}
 static void pb26_retry_extensions(unsigned attempt)
 {
     Class glue = objc_getClass("PBFPosterExtensionDataStoreXPCServiceGlue");
@@ -289,7 +309,8 @@ static void pb26_retry_extensions(unsigned attempt)
     unsigned long count = pb26_responds(known, "count") ?
         ((unsigned long (*)(id, SEL))objc_msgSend)(known, sel_registerName("count")) : 0;
     fprintf(stderr, "pb26 recovery: attempt %u known extensions %lu\n", attempt, count);
-    if (count || attempt >= 3 || !pb26_responds(store, "updateExtensionsAndNotifyWhenComplete:")) return;
+    if (count) { pb26_report_roles(store); return; }
+    if (attempt >= 3 || !pb26_responds(store, "updateExtensionsAndNotifyWhenComplete:")) return;
     id provider = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("extensionProvider"));
     if (!provider) {
         if (!pb26_responds(store, "_setupExtensionProvider")) return;
