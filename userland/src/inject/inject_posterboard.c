@@ -299,7 +299,7 @@ static void pb26_retry_extensions(unsigned attempt)
         sel_registerName("updateExtensionsAndNotifyWhenComplete:"), ^{
             fprintf(stderr, "pb26 recovery: native extension refresh completed\n");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
-                dispatch_get_main_queue(), ^{ pb26_retry_extensions(attempt + 1); });
+                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ pb26_retry_extensions(attempt + 1); });
         });
 }
 static void pb26_install_extension_retry(void)
@@ -311,7 +311,10 @@ static void pb26_install_extension_retry(void)
     id build = ((id (*)(id, SEL, id))objc_msgSend)(version, sel_registerName("objectForKey:"), (id)CFSTR("ProductBuildVersion"));
     if (!build || !((BOOL (*)(id, SEL, id))objc_msgSend)(build, sel_registerName("isEqualToString:"), (id)CFSTR("23G90"))) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC),
-        dispatch_get_main_queue(), ^{ pb26_retry_extensions(0); });
+        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            fprintf(stderr, "pb26 recovery: worker entered native store lookup\n");
+            pb26_retry_extensions(0);
+        });
     fprintf(stderr, "pb26 recovery: bounded native provider retry enabled for 23G90\n");
 }
 
