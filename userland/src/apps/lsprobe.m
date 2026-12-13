@@ -293,6 +293,13 @@ written_age(const char *path)
 static void
 probe_files(unsigned long seconds)
 {
+	/* Cryptex graft marker controls the one-time LaunchServices rebuild. Read it
+	 * without touching the persistent Data volume: a stale marker can explain
+	 * AppExtensions in launchd cache but no runtime knownExtensions. */
+	say("lsprobe t=%lu cryptex_grafted_marker=%d launchservices_cache=%ld", seconds,
+	    exists("/private/var/db/.annibale-cryptex-grafted"),
+	    count_entries("/private/var/mobile/Containers/Data/InternalDaemon"));
+
 	say("lsprobe t=%lu files_applications=%ld files_staged=%ld mobileinstallation_dir=%ld "
 	    "iconstate=%d icondomain=%d posterboard_dir=%ld posterboard_db=%d pluginkit_dir=%ld "
 	    "containers_system=%ld",
