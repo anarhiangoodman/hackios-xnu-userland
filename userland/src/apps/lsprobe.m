@@ -786,6 +786,44 @@ probe(unsigned long seconds)
 	say("lsprobe probe t=%lu done", seconds);
 }
 
+/* Dedicated query, independent of the all-applications dump and its output cap.
+ * The selector is present in 23G90 CoreServices. NSInvocation checks the actual
+ * runtime signature before sending a class method with one object argument. */
+static int wallpaper_registry(void)
+{
+    @autoreleasepool {
+        void *framework=dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
+        if (!framework) { say("wallpaper_registry framework=unavailable");return 1; }
+        NSString *path=@"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex";
+        NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+        NSString *identifier=info[@"CFBundleIdentifier"];
+        NSDictionary *attributes=info[@"EXAppExtensionAttributes"];
+        say("wallpaper_registry bundle=%d executable=%d identifier=%s point=%s",
+            info!=nil,exists([[path stringByAppendingPathComponent:@"MercuryPosterExtension"] fileSystemRepresentation]),
+            utf8(identifier),utf8(attributes[@"EXExtensionPointIdentifier"]));
+        if (![identifier isEqualToString:@"com.apple.MercuryPoster"])return 1;
+        Class cls=NSClassFromString(@"LSPlugInKitProxy");
+        SEL selector=NSSelectorFromString(@"plugInKitProxyForIdentifier:");
+        NSMethodSignature *signature=[cls methodSignatureForSelector:selector];
+        if (!signature || signature.numberOfArguments!=3 || strcmp(signature.methodReturnType,@encode(id)) ||
+            strcmp([signature getArgumentTypeAtIndex:2],@encode(id))) {
+            say("wallpaper_registry proxy_api=unavailable-or-signature-mismatch");return 1;
+        }
+        NSInvocation *invocation=[NSInvocation invocationWithMethodSignature:signature];
+        invocation.target=cls;invocation.selector=selector;
+        id argument=identifier;[invocation setArgument:&argument atIndex:2];
+        say("wallpaper_registry query=begin");
+        @try {
+            [invocation invoke];__unsafe_unretained id answer=nil;[invocation getReturnValue:&answer];
+            say("wallpaper_registry proxy=%s",answer?"registered":"absent");
+            if (answer) say("wallpaper_registry proxy_detail=%s",utf8([answer description]));
+            return answer?0:1;
+        } @catch(NSException *exception) {
+            say("wallpaper_registry exception=%s",utf8(exception.name));return 1;
+        }
+    }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -793,6 +831,7 @@ main(int argc, char **argv)
 	 * blocked before its first reading" both leave the log empty, and telling them apart has cost
 	 * several rounds. One line makes the two cases different. */
 	say("lsprobe started pid=%d argc=%d", (int)getpid(), argc);
+	if (argc==2 && !strcmp(argv[1],"--wallpaper-registry")) return wallpaper_registry();
 	unsigned long elapsed = 0;
 
 	if (argc < 2) {
