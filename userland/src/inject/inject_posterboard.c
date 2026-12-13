@@ -272,30 +272,64 @@ static BOOL pb26_responds(id object, const char *name)
     return object && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object,
         sel_registerName("respondsToSelector:"), sel_registerName(name));
 }
-/* Report native role state only. Do not manufacture a replacement wallpaper
- * or overwrite a user's role while diagnosing late ExtensionKit registration. */
-static void pb26_report_roles(id store)
+/* Use the same native descriptor and paired wallpaper creation path as the
+ * gallery, after the lock-screen coordinator can answer a valid empty list. */
+static void pb26_seed_empty_lock_role(id store)
 {
-    Class cls=objc_getClass("PBFPosterExtensionDataStore");
-    if (!pb26_responds((id)cls,"supportedRoles") ||
-        !pb26_responds(store,"posterConfigurationsForRole:error:")) return;
-    id roles=((id (*)(id,SEL))objc_msgSend)((id)cls,sel_registerName("supportedRoles"));
-    if (!pb26_responds(roles,"allObjects")) return;
-    roles=((id (*)(id,SEL))objc_msgSend)(roles,sel_registerName("allObjects"));
-    if (!pb26_responds(roles,"count") || !pb26_responds(roles,"objectAtIndex:")) return;
-    unsigned long count=((unsigned long (*)(id,SEL))objc_msgSend)(roles,sel_registerName("count"));
-    for (unsigned long i=0;i<count && i<8;i++) {
-        id role=((id (*)(id,SEL,unsigned long))objc_msgSend)(roles,sel_registerName("objectAtIndex:"),i);
-        id error=nil;
-        id posters=((id (*)(id,SEL,id,id *))objc_msgSend)(store,sel_registerName("posterConfigurationsForRole:error:"),role,&error);
-        unsigned long n=pb26_responds(posters,"count")?((unsigned long (*)(id,SEL))objc_msgSend)(posters,sel_registerName("count")):0;
-        fprintf(stderr,"pb26 recovery: role %.100s configurations=%lu error=%.200s\n",text_of(role),n,text_of(error));
+    const char *list = "posterConfigurationsForRole:error:";
+    const char *lookup = "posterDescriptorsForExtensionBundleIdentifier:error:";
+    const char *create = "createPosterConfigurationForProviderIdentifier:posterDescriptorIdentifier:role:completion:";
+    if (!pb26_responds(store, list) || !pb26_responds(store, lookup) ||
+        !pb26_responds(store, create)) return;
+
+    id role = (id)CFSTR("PRPosterRoleLockScreen");
+    id error = nil;
+    id posters = ((id (*)(id, SEL, id, id *))objc_msgSend)(store, sel_registerName(list), role, &error);
+    if (error || !pb26_responds(posters, "count")) {
+        fprintf(stderr, "pb26 recovery: lock role unavailable %.200s\n", text_of(error));
+        return;
     }
+    unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(posters, sel_registerName("count"));
+    fprintf(stderr, "pb26 recovery: lock configurations=%lu\n", count);
+    if (count) return;
+
+    id provider = (id)CFSTR("com.apple.GradientPoster.GradientPosterExtension");
+    id descriptors = ((id (*)(id, SEL, id, id *))objc_msgSend)(store, sel_registerName(lookup), provider, &error);
+    if (error || !pb26_responds(descriptors, "firstObject")) {
+        fprintf(stderr, "pb26 recovery: system gradient unavailable %.200s\n", text_of(error));
+        return;
+    }
+    id descriptor = ((id (*)(id, SEL))objc_msgSend)(descriptors, sel_registerName("firstObject"));
+    const char *key = pb26_responds(descriptor, "descriptorIdentifier") ? "descriptorIdentifier" : "identifier";
+    if (!pb26_responds(descriptor, key)) return;
+    id identifier = ((id (*)(id, SEL))objc_msgSend)(descriptor, sel_registerName(key));
+    if (!identifier) return;
+
+    ((void (*)(id, SEL, id, id, id, void (^)(id, id)))objc_msgSend)(store,
+        sel_registerName(create), provider, identifier, role, ^(id path, id failure) {
+            fprintf(stderr, "pb26 recovery: native gradient path=%s error=%.200s\n",
+                path ? "created" : "missing", text_of(failure));
+        });
 }
-static void pb26_retry_extensions(unsigned attempt)
+
+static void pb26_retry_extensions(void *context);
+
+static void pb26_schedule_retry(unsigned attempt)
 {
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+        (void *)(uintptr_t)attempt, pb26_retry_extensions);
+}
+
+static void pb26_retry_extensions(void *context)
+{
+    unsigned attempt = (unsigned)(uintptr_t)context;
+    fprintf(stderr, "pb26 recovery: native store lookup %u\n", attempt);
     Class glue = objc_getClass("PBFPosterExtensionDataStoreXPCServiceGlue");
-    if (!pb26_responds((id)glue, "sharedInstance")) return;
+    if (!pb26_responds((id)glue, "sharedInstance")) {
+        if (attempt < 3) pb26_schedule_retry(attempt + 1);
+        return;
+    }
     id shared = ((id (*)(id, SEL))objc_msgSend)((id)glue, sel_registerName("sharedInstance"));
     if (!pb26_responds(shared, "_dataStoreWithError:")) return;
     id error = nil;
@@ -303,13 +337,17 @@ static void pb26_retry_extensions(unsigned attempt)
     if (!store || error || !pb26_responds(store, "knownExtensions") ||
         !pb26_responds(store, "extensionProvider")) {
         fprintf(stderr, "pb26 recovery: store unavailable, error %.200s\n", text_of(error));
+        if (attempt < 3) pb26_schedule_retry(attempt + 1);
         return;
     }
     id known = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("knownExtensions"));
     unsigned long count = pb26_responds(known, "count") ?
         ((unsigned long (*)(id, SEL))objc_msgSend)(known, sel_registerName("count")) : 0;
     fprintf(stderr, "pb26 recovery: attempt %u known extensions %lu\n", attempt, count);
-    if (count) { pb26_report_roles(store); return; }
+    if (count) {
+        pb26_seed_empty_lock_role(store);
+        return;
+    }
     if (attempt >= 3 || !pb26_responds(store, "updateExtensionsAndNotifyWhenComplete:")) return;
     id provider = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("extensionProvider"));
     if (!provider) {
@@ -319,8 +357,7 @@ static void pb26_retry_extensions(unsigned attempt)
     ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(store,
         sel_registerName("updateExtensionsAndNotifyWhenComplete:"), ^{
             fprintf(stderr, "pb26 recovery: native extension refresh completed\n");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
-                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ pb26_retry_extensions(attempt + 1); });
+            pb26_schedule_retry(attempt + 1);
         });
 }
 static void pb26_install_extension_retry(void)
@@ -331,12 +368,8 @@ static void pb26_install_extension_retry(void)
         sel_registerName("dictionaryWithContentsOfFile:"), (id)CFSTR("/System/Library/CoreServices/SystemVersion.plist"));
     id build = ((id (*)(id, SEL, id))objc_msgSend)(version, sel_registerName("objectForKey:"), (id)CFSTR("ProductBuildVersion"));
     if (!build || !((BOOL (*)(id, SEL, id))objc_msgSend)(build, sel_registerName("isEqualToString:"), (id)CFSTR("23G90"))) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC),
-        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            fprintf(stderr, "pb26 recovery: worker entered native store lookup\n");
-            pb26_retry_extensions(0);
-        });
-    fprintf(stderr, "pb26 recovery: bounded native provider retry enabled for 23G90\n");
+    pb26_schedule_retry(0);
+    fprintf(stderr, "pb26 recovery: bounded native provider and empty lock role recovery enabled for 23G90\n");
 }
 
 __attribute__((constructor)) static void
