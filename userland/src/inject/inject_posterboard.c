@@ -406,19 +406,68 @@ pb26_prewarm(void *context)
 static id (*pb26_execute_queries)(id, SEL, id);
 
 static id
+pb26_ls_fallback_identities(id query, id point)
+{
+    if (!point || !pb26_responds(point, "UTF8String")) return nil;
+    if (strcmp(text_of(point), "com.apple.posterkit.provider") != 0) return nil;
+    Class epCls = objc_getClass("LSExtensionPointRecord");
+    Class aeCls = objc_getClass("LSApplicationExtensionRecord");
+    Class idCls = objc_getClass("_EXExtensionIdentity");
+    Class arrCls = objc_getClass("NSMutableArray");
+    if (!epCls || !aeCls || !idCls || !arrCls) return nil;
+    id err = nil;
+    id ep = ((id (*)(id, SEL, id, unsigned int, id *))objc_msgSend)(
+        ((id (*)(id, SEL))objc_msgSend)((id)epCls, sel_registerName("alloc")),
+        sel_registerName("initWithIdentifier:platform:error:"), point, 2u, &err);
+    if (!ep) return nil;
+    id en = ((id (*)(id, SEL, id, unsigned long long))objc_msgSend)(
+        (id)aeCls, sel_registerName("enumeratorWithExtensionPointRecord:options:"), ep, 0ULL);
+    id out = ((id (*)(id, SEL))objc_msgSend)((id)arrCls, sel_registerName("array"));
+    if (en && out) {
+        SEL nextObj = sel_registerName("nextObject");
+        SEL matchesSel = sel_registerName("matchesRecord:");
+        SEL initRec = sel_registerName("initWithApplicationExtensionRecord:");
+        SEL addObj = sel_registerName("addObject:");
+        SEL rel = sel_registerName("release");
+        BOOL canMatch = pb26_responds(query, "matchesRecord:");
+        id rec = nil;
+        while ((rec = ((id (*)(id, SEL))objc_msgSend)(en, nextObj)) != nil) {
+            if (canMatch && !((BOOL (*)(id, SEL, id))objc_msgSend)(query, matchesSel, rec)) continue;
+            id ext = ((id (*)(id, SEL, id))objc_msgSend)(
+                ((id (*)(id, SEL))objc_msgSend)((id)idCls, sel_registerName("alloc")), initRec, rec);
+            if (ext) {
+                ((void (*)(id, SEL, id))objc_msgSend)(out, addObj, ext);
+                ((void (*)(id, SEL))objc_msgSend)(ext, rel);
+            }
+        }
+    }
+    ((void (*)(id, SEL))objc_msgSend)(ep, sel_registerName("release"));
+    return out;
+}
+
+static id
 pb26_trace_queries(id self, SEL selector, id queries)
 {
     id result = pb26_execute_queries(self, selector, queries);
-    static unsigned traced;
-    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
-        unsigned long count = pb26_responds(result, "count") ?
-            ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
-        if (pb26_responds(queries, "firstObject")) {
-            id first = ((id (*)(id, SEL))objc_msgSend)(queries, sel_registerName("firstObject"));
-            id point = pb26_responds(first, "extensionPointIdentifier") ?
-                ((id (*)(id, SEL))objc_msgSend)(first, sel_registerName("extensionPointIdentifier")) : nil;
-            fprintf(stderr, "pb26 recovery: ExtensionKit point %.100s result count=%lu\n", text_of(point), count);
+    unsigned long count = pb26_responds(result, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+    id first = pb26_responds(queries, "firstObject") ?
+        ((id (*)(id, SEL))objc_msgSend)(queries, sel_registerName("firstObject")) : nil;
+    id point = first && pb26_responds(first, "extensionPointIdentifier") ?
+        ((id (*)(id, SEL))objc_msgSend)(first, sel_registerName("extensionPointIdentifier")) : nil;
+    if (count == 0 && first && point) {
+        id fallback = pb26_ls_fallback_identities(first, point);
+        unsigned long fbCount = pb26_responds(fallback, "count") ?
+            ((unsigned long (*)(id, SEL))objc_msgSend)(fallback, sel_registerName("count")) : 0;
+        if (fbCount > 0) {
+            result = fallback;
+            count = fbCount;
+            fprintf(stderr, "pb26 recovery: LS fallback supplied %lu identities for %.100s\n", count, text_of(point));
         }
+    }
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8 && first) {
+        fprintf(stderr, "pb26 recovery: ExtensionKit point %.100s result count=%lu\n", text_of(point), count);
     }
     return result;
 }
