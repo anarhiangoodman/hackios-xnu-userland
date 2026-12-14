@@ -223,10 +223,16 @@ var_is_apfs(void)
  */
 static int os_cryptex_grafted;          /* this boot: set by mount_cryptex */
 
+static int var_on_flash;                /* this boot: /private/var is the APFS data volume of darwin_var */
+
 static void
 launchservices_rebuild_once(void)
 {
+#ifdef SONGYUAN_PORT
+	static const char marker[] = "/private/var/db/.songyuan-ls-mi-v1";
+#else
 	static const char marker[] = "/private/var/db/.annibale-cryptex-grafted";
+#endif
 	static const char daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon/";
 	static char outer[4096], inner[4096];
 	char caches[160], file[320];
@@ -235,9 +241,15 @@ launchservices_rebuild_once(void)
 	struct stat st;
 	int fd, removed = 0;
 
+#ifdef SONGYUAN_PORT
+	if ((!os_cryptex_grafted && !var_on_flash) || lstat(marker, &st) == 0) {
+		return;
+	}
+#else
 	if (!os_cryptex_grafted || lstat(marker, &st) == 0) {
 		return;
 	}
+#endif
 	fd = open(daemons, O_RDONLY | O_DIRECTORY, 0);
 	while (fd >= 0 && (n = getdirentries(fd, outer, sizeof(outer), &at_outer)) > 0) {
 		for (ssize_t i = 0; i < n; i += ((struct dirent *)(outer + i))->d_reclen) {
@@ -279,8 +291,6 @@ launchservices_rebuild_once(void)
 	}
 	printf("  first boot with the OS cryptex grafted: %d LaunchServices database files removed for lsd to rebuild\n", removed);
 }
-
-static int var_on_flash;                /* this boot: /private/var is the APFS data volume of darwin_var */
 
 static int
 mount_writable(void)
