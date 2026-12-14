@@ -624,6 +624,44 @@ pb26_install_query_fallback(void)
 
 static id (*pb26_rb_exec_launch)(id, SEL, id, id, id, id *);
 static BOOL (*pb26_rb_cfg_ext)(id, SEL, id, id *);
+static BOOL (*pb26_rb_has_ent)(id, SEL, id);
+static BOOL (*pb26_rb_has_dom)(id, SEL, unsigned long long);
+
+static BOOL
+pb26_trace_rb_has_ent(id self, SEL selector, id ent)
+{
+    BOOL ok = pb26_rb_has_ent(self, selector, ent);
+    if (!ok && ent) {
+        const char *name = text_of(ent);
+        if (name && (strstr(name, "poster") || strstr(name, "extension") || strstr(name, "launch"))) {
+            BOOL isPosterHost = pb26_rb_has_ent(self, selector, (id)CFSTR("com.apple.runningboard.posterkit.host"));
+            static unsigned logged;
+            if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
+                fprintf(stderr, "pb26 rb ent denied: ent=%.100s posterHost=%d client=%.80s\n",
+                    name, isPosterHost, text_of(self));
+            }
+            if (isPosterHost && (!strcmp(name, "com.apple.extensionkit.host.extension-point-identifiers") ||
+                !strcmp(name, "com.apple.private.extensionkit.extension-management"))) {
+                return YES;
+            }
+        }
+    }
+    return ok;
+}
+
+static BOOL
+pb26_trace_rb_has_dom(id self, SEL selector, unsigned long long dom)
+{
+    BOOL ok = pb26_rb_has_dom(self, selector, dom);
+    if (!ok && pb26_rb_has_ent &&
+        pb26_rb_has_ent(self, sel_registerName("rb_hasEntitlement:"), (id)CFSTR("com.apple.runningboard.posterkit.host"))) {
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
+            fprintf(stderr, "pb26 rb dom denied: dom=%#llx client=%.80s\n", dom, text_of(self));
+        }
+    }
+    return ok;
+}
 
 static id
 pb26_trace_rb_exec_launch(id self, SEL selector, id req, id existing, id reqId, id *errOut)
@@ -659,13 +697,19 @@ pb26_install_rb_hooks(void)
 {
     Class lm = objc_getClass("RBLaunchManager");
     Class dp = objc_getClass("RBExtensionDataProvider");
+    Class cc = objc_getClass("RBConnectionClient");
     Method m;
     if (lm && (m = class_getInstanceMethod(lm, sel_registerName("executeLaunchRequest:existingProcess:requestIdentity:withError:"))))
         pb26_rb_exec_launch = (id (*)(id, SEL, id, id, id, id *))method_setImplementation(m, (IMP)pb26_trace_rb_exec_launch);
     if (dp && (m = class_getInstanceMethod(dp, sel_registerName("configureLaunchContext:error:"))))
         pb26_rb_cfg_ext = (BOOL (*)(id, SEL, id, id *))method_setImplementation(m, (IMP)pb26_trace_rb_cfg_ext);
-    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d)\n",
-        pb26_rb_exec_launch != NULL, pb26_rb_cfg_ext != NULL);
+    if (cc && (m = class_getInstanceMethod(cc, sel_registerName("rb_hasEntitlement:"))))
+        pb26_rb_has_ent = (BOOL (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_trace_rb_has_ent);
+    if (cc && (m = class_getInstanceMethod(cc, sel_registerName("rb_hasEntitlementDomain:"))))
+        pb26_rb_has_dom = (BOOL (*)(id, SEL, unsigned long long))method_setImplementation(m, (IMP)pb26_trace_rb_has_dom);
+    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d ent=%d dom=%d)\n",
+        pb26_rb_exec_launch != NULL, pb26_rb_cfg_ext != NULL,
+        pb26_rb_has_ent != NULL, pb26_rb_has_dom != NULL);
 }
 
 __attribute__((constructor)) static void
