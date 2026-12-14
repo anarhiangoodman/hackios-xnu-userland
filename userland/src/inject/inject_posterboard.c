@@ -710,7 +710,8 @@ pb26_trace_rb_ent_has(id self, SEL selector, id ent)
                     fprintf(stderr, "pb26 RBEntitlements denied: ent=%.100s posterHost=1\n", name);
                 }
                 if (!strcmp(name, "com.apple.extensionkit.host.extension-point-identifiers") ||
-                    !strcmp(name, "com.apple.private.extensionkit.extension-management")) {
+                    !strcmp(name, "com.apple.private.extensionkit.extension-management") ||
+                    !strcmp(name, "com.apple.runningboard.launch_extensions")) {
                     return YES;
                 }
             }
