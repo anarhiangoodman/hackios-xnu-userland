@@ -36,6 +36,7 @@
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -43,6 +44,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <xpc/xpc.h>
+
+extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error);
+extern xpc_object_t xpc_copy_entitlement_for_token(const char *name, const audit_token_t *token);
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -473,7 +478,42 @@ static void (*pb26_execute_query_cb)(id, SEL, id, void (^)(id));
 static id (*pb26_inst_identities)(id, SEL);
 static id (*pb26_inst_extensions)(id, SEL);
 static id (*pb26_req_host_ent)(id, SEL);
+static id (*pb26_ext_point_cfg)(id, SEL);
 static id pb26_cached_poster_req;
+static id pb26_cached_poster_cfg;
+
+static id
+pb26_trace_ext_point_cfg(id self, SEL selector)
+{
+    id cfg = pb26_ext_point_cfg ? pb26_ext_point_cfg(self, selector) : nil;
+    if (cfg) return cfg;
+    id point = pb26_responds(self, "extensionPointIdentifier") ?
+        ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("extensionPointIdentifier")) : nil;
+    if (!point || strcmp(text_of(point), "com.apple.posterkit.provider") != 0) return nil;
+    if (!pb26_cached_poster_cfg) {
+        Class epCls = objc_getClass("LSExtensionPointRecord");
+        id err = nil;
+        id ep = epCls ? ((id (*)(id, SEL, id, unsigned int, id *))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)epCls, sel_registerName("alloc")),
+            sel_registerName("initWithIdentifier:platform:error:"), point, 2u, &err) : nil;
+        id sdk = ep ? ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("SDKDictionary")) : nil;
+        id raw = sdk && pb26_responds(sdk, "_expensiveDictionaryRepresentation") ?
+            ((id (*)(id, SEL))objc_msgSend)(sdk, sel_registerName("_expensiveDictionaryRepresentation")) : sdk;
+        id exCfg = raw && pb26_responds(raw, "objectForKey:") ?
+            ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("objectForKey:"), (id)CFSTR("EXExtensionPointConfiguration")) : nil;
+        if (exCfg) {
+            pb26_cached_poster_cfg = ((id (*)(id, SEL))objc_msgSend)(exCfg, sel_registerName("retain"));
+            fprintf(stderr, "pb26 recovery: loaded EXExtensionPointConfiguration for com.apple.posterkit.provider\n");
+        }
+        if (ep) ((void (*)(id, SEL))objc_msgSend)(ep, sel_registerName("release"));
+    }
+    return pb26_cached_poster_cfg;
+}
+static struct {
+    Class cls;
+    id (*orig)(id, SEL);
+} pb26_req_host_origs[16];
+static unsigned pb26_req_host_orig_count;
 
 static id
 pb26_trace_req_host_ent(id self, SEL selector)
@@ -482,27 +522,24 @@ pb26_trace_req_host_ent(id self, SEL selector)
         ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("extensionPointIdentifier")) : nil;
     if (point && strcmp(text_of(point), "com.apple.posterkit.provider") == 0) {
         if (!pb26_cached_poster_req) {
-            Class epCls = objc_getClass("LSExtensionPointRecord");
-            id err = nil;
-            id ep = epCls ? ((id (*)(id, SEL, id, unsigned int, id *))objc_msgSend)(
-                ((id (*)(id, SEL))objc_msgSend)((id)epCls, sel_registerName("alloc")),
-                sel_registerName("initWithIdentifier:platform:error:"), point, 2u, &err) : nil;
-            id sdk = ep ? ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("SDKDictionary")) : nil;
-            id raw = sdk && pb26_responds(sdk, "_expensiveDictionaryRepresentation") ?
-                ((id (*)(id, SEL))objc_msgSend)(sdk, sel_registerName("_expensiveDictionaryRepresentation")) : sdk;
-            id exCfg = raw && pb26_responds(raw, "objectForKey:") ?
-                ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("objectForKey:"), (id)CFSTR("EXExtensionPointConfiguration")) : nil;
-            id req = exCfg && pb26_responds(exCfg, "objectForKey:") ?
-                ((id (*)(id, SEL, id))objc_msgSend)(exCfg, sel_registerName("objectForKey:"), (id)CFSTR("EXRequiredEntitlements")) : nil;
-            if (req) {
-                pb26_cached_poster_req = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("retain"));
-                fprintf(stderr, "pb26 recovery: loaded EXRequiredEntitlements for com.apple.posterkit.provider\n");
+            Class dictCls = objc_getClass("NSDictionary");
+            if (dictCls) {
+                pb26_cached_poster_req = ((id (*)(id, SEL))objc_msgSend)(
+                    ((id (*)(id, SEL))objc_msgSend)((id)dictCls, sel_registerName("alloc")),
+                    sel_registerName("init"));
             }
-            if (ep) ((void (*)(id, SEL))objc_msgSend)(ep, sel_registerName("release"));
         }
         if (pb26_cached_poster_req) return pb26_cached_poster_req;
     }
-    return pb26_req_host_ent(self, selector);
+    Class cls = object_getClass(self);
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        for (unsigned i = 0; i < pb26_req_host_orig_count; i++) {
+            if (pb26_req_host_origs[i].cls == c && pb26_req_host_origs[i].orig) {
+                return pb26_req_host_origs[i].orig(self, selector);
+            }
+        }
+    }
+    return pb26_req_host_ent ? pb26_req_host_ent(self, selector) : nil;
 }
 
 static id
@@ -595,6 +632,12 @@ pb26_trace_inst_extensions(id self, SEL selector)
     return result;
 }
 
+static id (*pb26_rbs_args)(id, SEL);
+static void (*pb26_rbs_set_args)(id, SEL, id);
+static id pb26_rewrite_launch_args(id ctx, id args, const char *tag);
+static id pb26_trace_rbs_args(id self, SEL selector);
+static void pb26_trace_rbs_set_args(id self, SEL selector, id args);
+
 static void
 pb26_install_query_fallback(void)
 {
@@ -617,11 +660,62 @@ pb26_install_query_fallback(void)
     if ((m = class_getInstanceMethod(controller, sel_registerName("extensions"))))
         pb26_inst_extensions = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_inst_extensions);
     Class idCls = objc_getClass("_EXExtensionIdentity");
-    if (idCls && (m = class_getInstanceMethod(idCls, sel_registerName("requiredHostEntitlements"))))
+    if (idCls && (m = class_getInstanceMethod(idCls, sel_registerName("extensionPointConfiguration"))))
+        pb26_ext_point_cfg = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_ext_point_cfg);
+    SEL reqSel = sel_registerName("requiredHostEntitlements");
+    if (idCls && (m = class_getInstanceMethod(idCls, reqSel))) {
         pb26_req_host_ent = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_req_host_ent);
-    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed in %s (cls=%d inst=%d req=%d)\n",
+        if (pb26_req_host_orig_count < 16) {
+            pb26_req_host_origs[pb26_req_host_orig_count].cls = idCls;
+            pb26_req_host_origs[pb26_req_host_orig_count].orig = pb26_req_host_ent;
+            pb26_req_host_orig_count++;
+        }
+    }
+    unsigned int clsCount = 0;
+    Class *allClasses = objc_copyClassList(&clsCount);
+    unsigned reqHooks = pb26_req_host_ent != NULL ? 1 : 0;
+    if (allClasses) {
+        for (unsigned int i = 0; i < clsCount; i++) {
+            Class c = allClasses[i];
+            if (c == idCls) continue;
+            BOOL isSub = NO;
+            for (Class sup = class_getSuperclass(c); sup; sup = class_getSuperclass(sup)) {
+                if (sup == idCls) { isSub = YES; break; }
+            }
+            if (!isSub) {
+                const char *img = class_getImageName(c);
+                if (!img || !strstr(img, "ExtensionFoundation")) continue;
+            }
+            unsigned int mc = 0;
+            Method *methods = class_copyMethodList(c, &mc);
+            if (!methods) continue;
+            for (unsigned int j = 0; j < mc; j++) {
+                if (method_getName(methods[j]) == reqSel) {
+                    id (*orig)(id, SEL) = (id (*)(id, SEL))method_setImplementation(
+                        methods[j], (IMP)pb26_trace_req_host_ent);
+                    if (pb26_req_host_orig_count < 16) {
+                        pb26_req_host_origs[pb26_req_host_orig_count].cls = c;
+                        pb26_req_host_origs[pb26_req_host_orig_count].orig = orig;
+                        pb26_req_host_orig_count++;
+                    }
+                    reqHooks++;
+                    break;
+                }
+            }
+            free(methods);
+        }
+        free(allClasses);
+    }
+    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed in %s (cls=%d inst=%d req=%u)\n",
         getprogname() ? getprogname() : "?",
-        pb26_execute_queries != NULL, pb26_inst_identities != NULL, pb26_req_host_ent != NULL);
+        pb26_execute_queries != NULL, pb26_inst_identities != NULL, reqHooks);
+    Class lc = objc_getClass("RBSLaunchContext");
+    if (lc) {
+        if (!pb26_rbs_args && (m = class_getInstanceMethod(lc, sel_registerName("arguments"))))
+            pb26_rbs_args = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_rbs_args);
+        if (!pb26_rbs_set_args && (m = class_getInstanceMethod(lc, sel_registerName("setArguments:"))))
+            pb26_rbs_set_args = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_trace_rbs_set_args);
+    }
 }
 
 static id (*pb26_rb_exec_launch)(id, SEL, id, id, id, id *);
@@ -665,9 +759,51 @@ pb26_trace_rb_has_dom(id self, SEL selector, unsigned long long dom)
     return ok;
 }
 
+static void
+pb26_force_ctx_ext_type8(id ctx, const char *tag)
+{
+    if (!ctx) return;
+    id env = pb26_responds(ctx, "environment") ?
+        ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("environment")) : nil;
+    id aenv = pb26_responds(ctx, "_additionalEnvironment") ?
+        ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("_additionalEnvironment")) : nil;
+    id src = env ? env : aenv;
+    id m = src && pb26_responds(src, "mutableCopy") ?
+        ((id (*)(id, SEL))objc_msgSend)(src, sel_registerName("mutableCopy")) :
+        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMutableDictionary"), sel_registerName("dictionary"));
+    if (!m) return;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(m, sel_registerName("setObject:forKey:"),
+        (id)CFSTR("8"), (id)CFSTR("EXTENSION_KIT_EXTENSION_TYPE"));
+    int s1 = pb26_responds(ctx, "setEnvironment:");
+    int s2 = pb26_responds(ctx, "_setAdditionalEnvironment:");
+    int s3 = pb26_responds(ctx, "set_additionalEnvironment:");
+    if (s1) ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setEnvironment:"), m);
+    if (s2) ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("_setAdditionalEnvironment:"), m);
+    if (s3) ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("set_additionalEnvironment:"), m);
+    static unsigned setLogged;
+    if (__atomic_fetch_add(&setLogged, 1, __ATOMIC_RELAXED) < 6) {
+        fprintf(stderr, "pb26 rb %s set extType=8 (env=%d aenv=%d s_add=%d)\n", tag, s1, s2, s3);
+    }
+    ((void (*)(id, SEL))objc_msgSend)(m, sel_registerName("release"));
+    if (pb26_responds(ctx, "arguments") && pb26_responds(ctx, "setArguments:")) {
+        id curArgs = ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("arguments"));
+        id newArgs = pb26_rewrite_launch_args(ctx, curArgs, tag);
+        if (newArgs && newArgs != curArgs) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setArguments:"), newArgs);
+        }
+    }
+}
+
 static id
 pb26_trace_rb_exec_launch(id self, SEL selector, id req, id existing, id reqId, id *errOut)
 {
+    if (req && pb26_responds(req, "context")) {
+        id ctx = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("context"));
+        const char *rstr = text_of(reqId);
+        if (ctx && rstr && strstr(rstr, "Poster")) {
+            pb26_force_ctx_ext_type8(ctx, "exec");
+        }
+    }
     id res = pb26_rb_exec_launch(self, selector, req, existing, reqId, errOut);
     if (!res && errOut && *errOut) {
         const char *desc = text_of(*errOut);
@@ -685,6 +821,25 @@ static BOOL
 pb26_trace_rb_cfg_ext(id self, SEL selector, id ctx, id *errOut)
 {
     BOOL ok = pb26_rb_cfg_ext(self, selector, ctx, errOut);
+    if (ok && ctx) {
+        id ident = pb26_responds(ctx, "identity") ?
+            ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("identity")) : nil;
+        const char *idstr = text_of(ident);
+        if (idstr && strstr(idstr, "Poster")) {
+            id env = pb26_responds(ctx, "environment") ?
+                ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("environment")) : nil;
+            id cur = env && pb26_responds(env, "objectForKey:") ?
+                ((id (*)(id, SEL, id))objc_msgSend)(env, sel_registerName("objectForKey:"), (id)CFSTR("EXTENSION_KIT_EXTENSION_TYPE")) : nil;
+            static unsigned okLogged;
+            if (__atomic_fetch_add(&okLogged, 1, __ATOMIC_RELAXED) < 8) {
+                fprintf(stderr, "pb26 rb ext cfg ok: id=%.80s extType=%s\n",
+                    idstr, cur ? text_of(cur) : "(null)");
+            }
+            if (!cur || strcmp(text_of(cur), "8") != 0) {
+                pb26_force_ctx_ext_type8(ctx, "cfg");
+            }
+        }
+    }
     if (!ok && errOut && *errOut) {
         static unsigned logged;
         if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 12) {
@@ -713,7 +868,8 @@ pb26_trace_rb_ent_has(id self, SEL selector, id ent)
                 }
                 if (!strcmp(name, "com.apple.extensionkit.host.extension-point-identifiers") ||
                     !strcmp(name, "com.apple.private.extensionkit.extension-management") ||
-                    !strcmp(name, "com.apple.runningboard.launch_extensions")) {
+                    !strcmp(name, "com.apple.runningboard.launch_extensions") ||
+                    !strcmp(name, "com.apple.runningboard.extensionkit")) {
                     return YES;
                 }
             }
@@ -760,6 +916,117 @@ pb26_trace_rb_err_init(id self, SEL selector, id domain, long code, id userInfo)
     return err;
 }
 
+static id (*pb26_rbs_env)(id, SEL);
+static id (*pb26_rbs_aenv)(id, SEL);
+
+static id
+pb26_wrap_poster_env(id ctx, id dict)
+{
+    if (!dict || !ctx) return dict;
+    id ident = pb26_responds(ctx, "identity") ?
+        ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("identity")) : nil;
+    const char *idstr = text_of(ident);
+    if (!idstr || !strstr(idstr, "Poster")) return dict;
+    id cur = pb26_responds(dict, "objectForKey:") ?
+        ((id (*)(id, SEL, id))objc_msgSend)(dict, sel_registerName("objectForKey:"), (id)CFSTR("EXTENSION_KIT_EXTENSION_TYPE")) : nil;
+    if (cur && strcmp(text_of(cur), "8") == 0) return dict;
+    id m = pb26_responds(dict, "mutableCopy") ?
+        ((id (*)(id, SEL))objc_msgSend)(dict, sel_registerName("mutableCopy")) : nil;
+    if (!m) return dict;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(m, sel_registerName("setObject:forKey:"),
+        (id)CFSTR("8"), (id)CFSTR("EXTENSION_KIT_EXTENSION_TYPE"));
+    return ((id (*)(id, SEL))objc_msgSend)(m, sel_registerName("autorelease"));
+}
+
+static id
+pb26_trace_rbs_env(id self, SEL selector)
+{
+    return pb26_wrap_poster_env(self, pb26_rbs_env(self, selector));
+}
+
+static id
+pb26_trace_rbs_aenv(id self, SEL selector)
+{
+    return pb26_wrap_poster_env(self, pb26_rbs_aenv(self, selector));
+}
+
+static id
+pb26_rewrite_launch_args(id ctx, id args, const char *tag)
+{
+    if (!args || !pb26_responds(args, "count")) return args;
+    id ident = ctx && pb26_responds(ctx, "identity") ?
+        ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("identity")) : nil;
+    const char *idstr = text_of(ident);
+    unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(args, sel_registerName("count"));
+    SEL objAt = sel_registerName("objectAtIndex:");
+    for (unsigned long i = 0; i + 1 < n; i++) {
+        id k = ((id (*)(id, SEL, unsigned long))objc_msgSend)(args, objAt, i);
+        if (strcmp(text_of(k), "-LaunchArguments") != 0) continue;
+        id b64 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(args, objAt, i + 1);
+        Class dataCls = objc_getClass("NSData");
+        Class jsonCls = objc_getClass("NSJSONSerialization");
+        Class numCls = objc_getClass("NSNumber");
+        if (!dataCls || !jsonCls || !numCls) break;
+        id raw = ((id (*)(id, SEL, id, unsigned long))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)dataCls, sel_registerName("alloc")),
+            sel_registerName("initWithBase64EncodedString:options:"), b64, 0UL);
+        if (!raw) break;
+        id err = nil;
+        id obj = ((id (*)(id, SEL, id, unsigned long, id *))objc_msgSend)(
+            (id)jsonCls, sel_registerName("JSONObjectWithData:options:error:"), raw, 1UL, &err);
+        ((void (*)(id, SEL))objc_msgSend)(raw, sel_registerName("release"));
+        if (!obj || !pb26_responds(obj, "setObject:forKey:")) break;
+        id svc = ((id (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("objectForKey:"), (id)CFSTR("serviceName"));
+        const char *sstr = svc ? text_of(svc) : NULL;
+        if ((!idstr || !strstr(idstr, "Poster")) && (!sstr || !strstr(sstr, "Poster"))) break;
+        id curType = ((id (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("objectForKey:"), (id)CFSTR("type"));
+        if (curType && strcmp(text_of(curType), "8") == 0) break;
+        id eight = ((id (*)(id, SEL, int))objc_msgSend)((id)numCls, sel_registerName("numberWithInt:"), 8);
+        ((void (*)(id, SEL, id, id))objc_msgSend)(obj, sel_registerName("setObject:forKey:"), eight, (id)CFSTR("type"));
+        id outData = ((id (*)(id, SEL, id, unsigned long, id *))objc_msgSend)(
+            (id)jsonCls, sel_registerName("dataWithJSONObject:options:error:"), obj, 0UL, &err);
+        if (!outData) break;
+        id outB64 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outData, sel_registerName("base64EncodedStringWithOptions:"), 0UL);
+        if (!outB64) break;
+        id margs = ((id (*)(id, SEL))objc_msgSend)(args, sel_registerName("mutableCopy"));
+        if (margs) {
+            ((void (*)(id, SEL, unsigned long, id))objc_msgSend)(margs, sel_registerName("replaceObjectAtIndex:withObject:"), i + 1, outB64);
+            static unsigned argLogged;
+            if (__atomic_fetch_add(&argLogged, 1, __ATOMIC_RELAXED) < 6) {
+                fprintf(stderr, "pb26 %s args set type=8 for %.80s\n", tag, sstr ? sstr : (idstr ? idstr : "?"));
+            }
+            return ((id (*)(id, SEL))objc_msgSend)(margs, sel_registerName("autorelease"));
+        }
+        break;
+    }
+    return args;
+}
+
+static id
+pb26_trace_rbs_args(id self, SEL selector)
+{
+    return pb26_rewrite_launch_args(self, pb26_rbs_args(self, selector), "rb-get");
+}
+
+static void
+pb26_trace_rbs_set_args(id self, SEL selector, id args)
+{
+    pb26_rbs_set_args(self, selector, pb26_rewrite_launch_args(self, args, "rbs-set"));
+}
+
+static id (*pb26_rb_job_launch)(id, SEL, id, id, id *);
+static void pb26_force_ctx_ext_type8(id ctx, const char *tag);
+
+static id
+pb26_trace_rb_job_launch(id self, SEL selector, id ident, id ctx, id *errOut)
+{
+    const char *idstr = ident ? text_of(ident) : NULL;
+    if (ctx && idstr && strstr(idstr, "Poster")) {
+        pb26_force_ctx_ext_type8(ctx, "job");
+    }
+    return pb26_rb_job_launch(self, selector, ident, ctx, errOut);
+}
+
 static void
 pb26_install_rb_hooks(void)
 {
@@ -783,10 +1050,383 @@ pb26_install_rb_hooks(void)
         pb26_rb_ent_dom = (BOOL (*)(id, SEL, unsigned long long))method_setImplementation(m, (IMP)pb26_trace_rb_ent_dom);
     if (ne && (m = class_getInstanceMethod(ne, sel_registerName("initWithDomain:code:userInfo:"))))
         pb26_rb_err_init = (id (*)(id, SEL, id, long, id))method_setImplementation(m, (IMP)pb26_trace_rb_err_init);
-    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d cc=%d/%d re=%d/%d err=%d)\n",
-        pb26_rb_exec_launch != NULL, pb26_rb_cfg_ext != NULL,
+    Class lc = objc_getClass("RBSLaunchContext");
+    if (lc && !pb26_rbs_env && (m = class_getInstanceMethod(lc, sel_registerName("environment"))))
+        pb26_rbs_env = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_rbs_env);
+    if (lc && !pb26_rbs_aenv && (m = class_getInstanceMethod(lc, sel_registerName("_additionalEnvironment"))))
+        pb26_rbs_aenv = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_rbs_aenv);
+    Class jm = objc_getClass("RBLaunchdJobManager");
+    if (jm && (m = class_getInstanceMethod(jm, sel_registerName("createAndLaunchWithIdentity:context:error:"))))
+        pb26_rb_job_launch = (id (*)(id, SEL, id, id, id *))method_setImplementation(m, (IMP)pb26_trace_rb_job_launch);
+    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d jm=%d cc=%d/%d re=%d/%d err=%d)\n",
+        pb26_rb_exec_launch != NULL, pb26_rb_cfg_ext != NULL, pb26_rb_job_launch != NULL,
         pb26_rb_has_ent != NULL, pb26_rb_has_dom != NULL,
         pb26_rb_ent_has != NULL, pb26_rb_ent_dom != NULL, pb26_rb_err_init != NULL);
+}
+
+static char pb26_initial_ext_type[32] = "(unset)";
+
+static int
+pb26_b64_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static char *
+pb26_rewrite_b64_type8_c(const char *in)
+{
+    static const char b64t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t len = strlen(in);
+    if (len < 8 || len > 4096 || (len % 4) != 0) return NULL;
+    size_t maxd = (len / 4) * 3;
+    unsigned char *dec = malloc(maxd + 1);
+    if (!dec) return NULL;
+    size_t dlen = 0;
+    for (size_t i = 0; i < len; i += 4) {
+        int a = pb26_b64_val((unsigned char)in[i]);
+        int b = pb26_b64_val((unsigned char)in[i + 1]);
+        int c = in[i + 2] == '=' ? 0 : pb26_b64_val((unsigned char)in[i + 2]);
+        int d = in[i + 3] == '=' ? 0 : pb26_b64_val((unsigned char)in[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0) { free(dec); return NULL; }
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        dec[dlen++] = (unsigned char)(v >> 16);
+        if (in[i + 2] != '=') dec[dlen++] = (unsigned char)(v >> 8);
+        if (in[i + 3] != '=') dec[dlen++] = (unsigned char)v;
+    }
+    dec[dlen] = '\0';
+    char *hit = strstr((char *)dec, "\"type\":1");
+    if (!hit || (hit[8] != ',' && hit[8] != '}')) { free(dec); return NULL; }
+    hit[7] = '8';
+    char *out = malloc(((dlen + 2) / 3) * 4 + 1);
+    if (!out) { free(dec); return NULL; }
+    size_t olen = 0;
+    for (size_t i = 0; i < dlen; i += 3) {
+        uint32_t v = ((uint32_t)dec[i] << 16) |
+            (i + 1 < dlen ? ((uint32_t)dec[i + 1] << 8) : 0) |
+            (i + 2 < dlen ? (uint32_t)dec[i + 2] : 0);
+        out[olen++] = b64t[(v >> 18) & 63];
+        out[olen++] = b64t[(v >> 12) & 63];
+        out[olen++] = (i + 1 < dlen) ? b64t[(v >> 6) & 63] : '=';
+        out[olen++] = (i + 2 < dlen) ? b64t[v & 63] : '=';
+    }
+    out[olen] = '\0';
+    free(dec);
+    return out;
+}
+
+static char pb26_seed_status[96] = "not-run";
+
+static void
+pb26_seed_ui_running_extension(void)
+{
+    static int seeded;
+    if (seeded) return;
+    seeded = 1;
+    dlopen("/System/Library/Frameworks/ExtensionKit.framework/ExtensionKit", RTLD_LAZY);
+    Class uiCls = objc_getClass("ExtensionKit._EXRunningUIExtension");
+    Class baseCls = uiCls ? class_getSuperclass(uiCls) : objc_getClass("_EXExtensionIdentity");
+    if (!baseCls || !uiCls) {
+        snprintf(pb26_seed_status, sizeof(pb26_seed_status), "cls-missing(b=%p,u=%p)", (void *)baseCls, (void *)uiCls);
+        return;
+    }
+    Dl_info info;
+    if (!dladdr((const void *)baseCls, &info) || !info.dli_fbase) {
+        snprintf(pb26_seed_status, sizeof(pb26_seed_status), "dladdr-fail");
+        return;
+    }
+    uintptr_t fbase = (uintptr_t)info.dli_fbase;
+    int64_t *pred = (int64_t *)(fbase + 0x68160860);
+    id *slot = (id *)(fbase + 0x681607a8);
+    if (__atomic_load_n(pred, __ATOMIC_ACQUIRE) == -1 && *slot != nil) {
+        snprintf(pb26_seed_status, sizeof(pb26_seed_status), "already:%s", object_getClassName(*slot));
+        return;
+    }
+    id inst = nil;
+    if (class_respondsToSelector(uiCls, sel_registerName("init"))) {
+        inst = ((id (*)(id, SEL))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)uiCls, sel_registerName("alloc")),
+            sel_registerName("init"));
+    }
+    if (!inst) {
+        inst = class_createInstance(uiCls, 0);
+    }
+    if (inst) {
+        *slot = inst;
+        __atomic_store_n(pred, -1, __ATOMIC_RELEASE);
+        snprintf(pb26_seed_status, sizeof(pb26_seed_status), "seeded:%s", object_getClassName(inst));
+    } else {
+        snprintf(pb26_seed_status, sizeof(pb26_seed_status), "alloc-nil");
+    }
+}
+
+static const char *const pb26_safe_gallery_exts[] = {
+    "com.apple.GradientPoster.GradientPosterExtension",
+    "com.apple.MercuryPoster",
+    "com.apple.PhotosUIPrivate.PhotosPosterProvider",
+    "com.apple.EmojiPoster.EmojiPosterExtension",
+    "com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster",
+    "com.apple.PridePoster.PridePosterExtension",
+};
+
+static BOOL
+pb26_is_safe_gallery_ext(const char *idstr)
+{
+    if (!idstr || !idstr[0]) return NO;
+    for (size_t i = 0; i < sizeof(pb26_safe_gallery_exts) / sizeof(pb26_safe_gallery_exts[0]); i++) {
+        if (strcmp(idstr, pb26_safe_gallery_exts[i]) == 0) return YES;
+    }
+    return NO;
+}
+
+static id
+pb26_filter_gallery_descs(id desc_dict)
+{
+    if (!desc_dict || !pb26_responds(desc_dict, "allKeys")) return desc_dict;
+    Class mdictCls = objc_getClass("NSMutableDictionary");
+    if (!mdictCls) return desc_dict;
+    id keys = ((id (*)(id, SEL))objc_msgSend)(desc_dict, sel_registerName("allKeys"));
+    unsigned long n = keys && pb26_responds(keys, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count")) : 0;
+    id out = ((id (*)(id, SEL, unsigned long))objc_msgSend)(
+        (id)mdictCls, sel_registerName("dictionaryWithCapacity:"), n < 8UL ? n : 8UL);
+    if (!out) return desc_dict;
+    unsigned long kept = 0;
+    for (unsigned long i = 0; i < n; i++) {
+        id key = ((id (*)(id, SEL, unsigned long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
+        const char *kstr = text_of(key);
+        if (!pb26_is_safe_gallery_ext(kstr)) continue;
+        id val = ((id (*)(id, SEL, id))objc_msgSend)(desc_dict, sel_registerName("objectForKey:"), key);
+        if (!val) continue;
+        if (pb26_responds(val, "count") && pb26_responds(val, "subarrayWithRange:")) {
+            unsigned long cnt = ((unsigned long (*)(id, SEL))objc_msgSend)(val, sel_registerName("count"));
+            if (cnt == 0) continue;
+            if (cnt > 4UL) {
+                typedef struct { unsigned long loc, len; } pb26_range_t;
+                pb26_range_t r = { 0UL, 4UL };
+                id sub = ((id (*)(id, SEL, pb26_range_t))objc_msgSend)(
+                    val, sel_registerName("subarrayWithRange:"), r);
+                if (sub) val = sub;
+            }
+        }
+        ((void (*)(id, SEL, id, id))objc_msgSend)(out, sel_registerName("setObject:forKey:"), val, key);
+        kept++;
+    }
+    static unsigned logged;
+    if (n > 0 && __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) {
+        fprintf(stderr, "pb26 recovery: gallery whitelist %lu -> %lu safe exts\n", n, kept);
+    }
+    return out;
+}
+
+static id (*pb26_orig_gallery_init)(id, SEL, id, id, id);
+static void (*pb26_orig_basic_handle)(id, SEL, id, id);
+static void (*pb26_orig_basic_set)(id, SEL, id);
+static id (*pb26_orig_initial_posters)(id, SEL, id, id);
+static id (*pb26_orig_switcher_cfg)(id, SEL);
+static int pb26_persisted_7565_checked;
+static int pb26_basic_hooked;
+
+static void
+pb26_hook_basic_handle(id self, SEL selector, id desc_dict, id completion)
+{
+    pb26_orig_basic_handle(self, selector, pb26_filter_gallery_descs(desc_dict), completion);
+}
+
+static void
+pb26_hook_basic_set(id self, SEL selector, id desc_dict)
+{
+    pb26_orig_basic_set(self, selector, pb26_filter_gallery_descs(desc_dict));
+}
+
+static void
+pb26_install_basic_layout_hooks(void)
+{
+    if (__atomic_load_n(&pb26_basic_hooked, __ATOMIC_ACQUIRE)) return;
+    Class bl = objc_getClass("PBFBasicPosterGalleryLayoutProvider");
+    if (!bl) return;
+    static const char *const handle_sels[] = {
+        "handlePosterDescriptorsDidChange:withCompletion:",
+        "handlePosterDescriptors:withCompletion:",
+    };
+    static const char *const set_sels[] = {
+        "setPosterDescriptorsByExtensionBundleIdentifier:",
+        "setPosterDescriptors:",
+    };
+    Method m;
+    int hooked = 0;
+    for (size_t i = 0; i < sizeof(handle_sels) / sizeof(handle_sels[0]); i++) {
+        if ((m = class_getInstanceMethod(bl, sel_registerName(handle_sels[i])))) {
+            IMP cur = method_getImplementation(m);
+            if (cur != (IMP)pb26_hook_basic_handle) {
+                pb26_orig_basic_handle = (void (*)(id, SEL, id, id))method_setImplementation(m, (IMP)pb26_hook_basic_handle);
+            }
+            hooked++;
+            break;
+        }
+    }
+    for (size_t i = 0; i < sizeof(set_sels) / sizeof(set_sels[0]); i++) {
+        if ((m = class_getInstanceMethod(bl, sel_registerName(set_sels[i])))) {
+            IMP cur = method_getImplementation(m);
+            if (cur != (IMP)pb26_hook_basic_set) {
+                pb26_orig_basic_set = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_hook_basic_set);
+            }
+            hooked++;
+            break;
+        }
+    }
+    if (hooked > 0) {
+        __atomic_store_n(&pb26_basic_hooked, 1, __ATOMIC_RELEASE);
+        fprintf(stderr, "pb26 recovery: PBFBasicPosterGalleryLayoutProvider whitelist hooked (%d)\n", hooked);
+    }
+}
+
+static id
+pb26_lookup_template_path(id coord_provider, CFStringRef provider_id, CFStringRef desc_id)
+{
+    if (!coord_provider || !provider_id || !desc_id) return nil;
+    if (!pb26_responds(coord_provider, "pbf_posterExtensionStoreCoordinatorForProviderIdentifier:error:")) return nil;
+    id err = nil;
+    id ext_coord = ((id (*)(id, SEL, id, id *))objc_msgSend)(
+        coord_provider, sel_registerName("pbf_posterExtensionStoreCoordinatorForProviderIdentifier:error:"),
+        (id)provider_id, &err);
+    if (!ext_coord) return nil;
+    if (pb26_responds(ext_coord, "staticDescriptorStoreCoordinatorForIdentifier:")) {
+        id desc_coord = ((id (*)(id, SEL, id))objc_msgSend)(
+            ext_coord, sel_registerName("staticDescriptorStoreCoordinatorForIdentifier:"), (id)desc_id);
+        if (desc_coord && pb26_responds(desc_coord, "hasKnownVersions") &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(desc_coord, sel_registerName("hasKnownVersions")) &&
+            pb26_responds(desc_coord, "pathOfLatestVersion")) {
+            id p = ((id (*)(id, SEL))objc_msgSend)(desc_coord, sel_registerName("pathOfLatestVersion"));
+            if (p) return p;
+        }
+    }
+    if (pb26_responds(ext_coord, "dynamicDescriptorStoreCoordinatorForIdentifier:")) {
+        id desc_coord = ((id (*)(id, SEL, id))objc_msgSend)(
+            ext_coord, sel_registerName("dynamicDescriptorStoreCoordinatorForIdentifier:"), (id)desc_id);
+        if (desc_coord && pb26_responds(desc_coord, "hasKnownVersions") &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(desc_coord, sel_registerName("hasKnownVersions")) &&
+            pb26_responds(desc_coord, "pathOfLatestVersion")) {
+            return ((id (*)(id, SEL))objc_msgSend)(desc_coord, sel_registerName("pathOfLatestVersion"));
+        }
+    }
+    return nil;
+}
+
+static id
+pb26_hook_initial_posters(id self, SEL selector, id coord_provider, id role)
+{
+    if (role && strcmp(text_of(role), "PRPosterRoleLockScreen") == 0) {
+        static const char *const k_providers[2] = {
+            "com.apple.GradientPoster.GradientPosterExtension",
+            "com.apple.MercuryPoster",
+        };
+        static const char *const k_descs[2] = { "hero", "fluidity.one" };
+        for (int i = 0; i < 2; i++) {
+            CFStringRef pid_cf = CFStringCreateWithCString(kCFAllocatorDefault, k_providers[i], kCFStringEncodingUTF8);
+            CFStringRef did_cf = CFStringCreateWithCString(kCFAllocatorDefault, k_descs[i], kCFStringEncodingUTF8);
+            id tpath = (pid_cf && did_cf) ? pb26_lookup_template_path(coord_provider, pid_cf, did_cf) : nil;
+            if (pid_cf) CFRelease(pid_cf);
+            if (did_cf) CFRelease(did_cf);
+            if (tpath && pb26_responds(self, "incomingPosterConfigurationForRole:templatePath:userInfo:")) {
+                Class dictCls = objc_getClass("NSDictionary");
+                Class arrCls = objc_getClass("NSArray");
+                id uinfo = dictCls ? ((id (*)(id, SEL))objc_msgSend)((id)dictCls, sel_registerName("dictionary")) : nil;
+                id cfg = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+                    self, sel_registerName("incomingPosterConfigurationForRole:templatePath:userInfo:"),
+                    role, tpath, uinfo);
+                if (cfg && arrCls) {
+                    id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)arrCls, sel_registerName("arrayWithObject:"), cfg);
+                    if (arr) {
+                        fprintf(stderr, "pb26 recovery: initial LockScreen -> %s:%s\n", k_providers[i], k_descs[i]);
+                        return arr;
+                    }
+                }
+            }
+        }
+    }
+    return pb26_orig_initial_posters ? pb26_orig_initial_posters(self, selector, coord_provider, role) : nil;
+}
+
+static id
+pb26_hook_gallery_init(id self, SEL selector, id cacheURL, id layoutProvider, id assertionProvider)
+{
+    pb26_install_basic_layout_hooks();
+    Class basicCls = objc_getClass("PBFBasicPosterGalleryLayoutProvider");
+    if (basicCls) {
+        id basic = ((id (*)(id, SEL))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)basicCls, sel_registerName("alloc")),
+            sel_registerName("init"));
+        if (basic) {
+            id res = pb26_orig_gallery_init(self, selector, cacheURL, basic, assertionProvider);
+            ((void (*)(id, SEL))objc_msgSend)(basic, sel_registerName("release"));
+            fprintf(stderr, "pb26 recovery: PBFGalleryController using offline PBFBasicPosterGalleryLayoutProvider\n");
+            return res;
+        }
+    }
+    return pb26_orig_gallery_init(self, selector, cacheURL, layoutProvider, assertionProvider);
+}
+
+static id
+pb26_hook_switcher_cfg(id self, SEL selector)
+{
+    id sw = pb26_orig_switcher_cfg(self, selector);
+    if (sw && !__atomic_load_n(&pb26_persisted_7565_checked, __ATOMIC_ACQUIRE) &&
+        pb26_responds(sw, "configurations")) {
+        id cfgs = ((id (*)(id, SEL))objc_msgSend)(sw, sel_registerName("configurations"));
+        unsigned long cnt = cfgs && pb26_responds(cfgs, "count") ?
+            ((unsigned long (*)(id, SEL))objc_msgSend)(cfgs, sel_registerName("count")) : 0;
+        if (cnt != 1) {
+            __atomic_store_n(&pb26_persisted_7565_checked, 1, __ATOMIC_RELEASE);
+        } else {
+            id active = ((id (*)(id, SEL, unsigned long))objc_msgSend)(cfgs, sel_registerName("objectAtIndex:"), 0UL);
+            id prov = active && pb26_responds(active, "providerBundleIdentifier") ?
+                ((id (*)(id, SEL))objc_msgSend)(active, sel_registerName("providerBundleIdentifier")) : nil;
+            id desc = active && pb26_responds(active, "descriptorIdentifier") ?
+                ((id (*)(id, SEL))objc_msgSend)(active, sel_registerName("descriptorIdentifier")) : nil;
+            if (prov && strcmp(text_of(prov), "com.apple.WallpaperKit.CollectionsPoster") == 0 &&
+                (!desc || strcmp(text_of(desc), "7565") == 0) &&
+                __sync_bool_compare_and_swap(&pb26_persisted_7565_checked, 0, 1)) {
+                id dsRef = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+                if (dsRef && pb26_responds(dsRef, "resetRole:error:")) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                            id err = nil;
+                            BOOL ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(
+                                dsRef, sel_registerName("resetRole:error:"),
+                                (id)CFSTR("PRPosterRoleLockScreen"), &err);
+                            fprintf(stderr, "pb26 recovery: resetRole PRPosterRoleLockScreen from 7565 ok=%d err=%.120s\n",
+                                ok ? 1 : 0, text_of(err));
+                            ((void (*)(id, SEL))objc_msgSend)(dsRef, sel_registerName("release"));
+                        });
+                }
+            }
+        }
+    }
+    return sw;
+}
+
+static void
+pb26_install_gallery_and_default_hooks(void)
+{
+    Method m;
+    Class gc = objc_getClass("PBFGalleryController");
+    if (gc && (m = class_getInstanceMethod(gc, sel_registerName("initWithGalleryCacheURL:galleryLayoutProvider:runtimeAssertionProvider:"))))
+        pb26_orig_gallery_init = (id (*)(id, SEL, id, id, id))method_setImplementation(m, (IMP)pb26_hook_gallery_init);
+    pb26_install_basic_layout_hooks();
+    Class ip = objc_getClass("PBFInitialPosterHelper");
+    if (ip && (m = class_getClassMethod(ip, sel_registerName("initialPosterConfigurationsWithModelCoordinatorProvider:role:"))))
+        pb26_orig_initial_posters = (id (*)(id, SEL, id, id))method_setImplementation(m, (IMP)pb26_hook_initial_posters);
+    Class ds = objc_getClass("PBFPosterExtensionDataStore");
+    if (ds && (m = class_getInstanceMethod(ds, sel_registerName("switcherConfiguration"))))
+        pb26_orig_switcher_cfg = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_hook_switcher_cfg);
+    fprintf(stderr, "pb26 recovery: gallery/default hooks installed (gc=%d bl=%d ip=%d ds=%d)\n",
+        pb26_orig_gallery_init != NULL, pb26_basic_hooked,
+        pb26_orig_initial_posters != NULL, pb26_orig_switcher_cfg != NULL);
 }
 
 __attribute__((constructor)) static void
@@ -794,6 +1434,18 @@ install_posterboard(void)
 {
     const char *program = getprogname();
     if (!program) return;
+    if (strcmp(program, "PosterBoard") != 0 && strstr(program, "Poster") != NULL) {
+        const char *cur = getenv("EXTENSION_KIT_EXTENSION_TYPE");
+        if (cur) snprintf(pb26_initial_ext_type, sizeof(pb26_initial_ext_type), "%s", cur);
+        else snprintf(pb26_initial_ext_type, sizeof(pb26_initial_ext_type), "(null)");
+        int argc = *_NSGetArgc();
+        char **argv = *_NSGetArgv();
+        if (argc >= 3 && argv[1] && argv[2] && strcmp(argv[1], "-LaunchArguments") == 0) {
+            char *nb64 = pb26_rewrite_b64_type8_c(argv[2]);
+            if (nb64) argv[2] = nb64;
+        }
+        pb26_seed_ui_running_extension();
+    }
     if (sb26_boot_arg_present("songyuan_poster_prewarm=1")) {
         if (!strcmp(program, "SpringBoard") && pb26_recovery_enabled()) {
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC),
@@ -825,11 +1477,30 @@ install_posterboard(void)
         }
         return;
     }
-    if (strcmp(program, "PosterBoard")) return;
+    if (strcmp(program, "PosterBoard")) {
+        if (strstr(program, "Poster") != NULL) {
+            setenv("EXTENSION_KIT_EXTENSION_TYPE", "8", 1);
+        }
+        return;
+    }
     if (pb26_recovery_enabled() && !sb26_boot_arg_present("songyuan_poster_prewarm=1")) {
         pb26_install_query_fallback();
+        pb26_install_gallery_and_default_hooks();
         pb26_schedule_retry(0);
         fprintf(stderr, "pb26 recovery: bounded native provider and empty lock role recovery enabled for 23G90\n");
+        Class epCls = objc_getClass("LSExtensionPointRecord");
+        id err = nil;
+        id ep = epCls ? ((id (*)(id, SEL, id, unsigned int, id *))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)epCls, sel_registerName("alloc")),
+            sel_registerName("initWithIdentifier:platform:error:"),
+            (id)CFSTR("com.apple.posterkit.provider"), 2u, &err) : nil;
+        id sdk = ep ? ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("SDKDictionary")) : nil;
+        id raw = sdk && pb26_responds(sdk, "_expensiveDictionaryRepresentation") ?
+            ((id (*)(id, SEL))objc_msgSend)(sdk, sel_registerName("_expensiveDictionaryRepresentation")) : sdk;
+        id exCfg = raw && pb26_responds(raw, "objectForKey:") ?
+            ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("objectForKey:"), (id)CFSTR("EXExtensionPointConfiguration")) : nil;
+        fprintf(stderr, "pb26 recovery: posterkit EXExtensionPointConfiguration=%.240s\n", text_of(exCfg));
+        if (ep) ((void (*)(id, SEL))objc_msgSend)(ep, sel_registerName("release"));
     }
     replace("NSError", "initWithDomain:code:userInfo:", (IMP)logged_error_init, &error_init);
     replace("PBFPosterExtensionDataStore",
@@ -1049,6 +1720,61 @@ mercury_image_callback(const struct mach_header *header, intptr_t slide)
     }
 }
 
+static mach_port_t pb26_main_mach_thread;
+
+static void
+pb26_sample_main_stack(const char *tag)
+{
+    if (!pb26_main_mach_thread) return;
+    arm_thread_state64_t state;
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(pb26_main_mach_thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) != KERN_SUCCESS) {
+        return;
+    }
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
+    uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(state);
+    char msg[512];
+    int pos = snprintf(msg, sizeof(msg), "pb26 %s:", tag);
+    for (int i = 0; i < 12 && pc && pos < (int)sizeof(msg) - 48; i++) {
+        Dl_info info = {0};
+        if (dladdr((const void *)pc, &info) && info.dli_fname) {
+            const char *base = strrchr(info.dli_fname, '/');
+            base = base ? base + 1 : info.dli_fname;
+            uintptr_t off = pc - (uintptr_t)info.dli_fbase;
+            if (info.dli_sname) {
+                pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " %s`%s(+%#lx)",
+                    base, info.dli_sname, (unsigned long)(pc - (uintptr_t)info.dli_saddr));
+            } else {
+                pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " %s+%#lx", base, (unsigned long)off);
+            }
+        } else {
+            pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " %#lx", (unsigned long)pc);
+        }
+        if (!fp || (fp & 7) || fp < 0x100000000ULL) break;
+        uintptr_t next_fp = ((uintptr_t *)fp)[0] & 0x7fffffffffffULL;
+        uintptr_t next_pc = ((uintptr_t *)fp)[1] & 0x7fffffffffffULL;
+        if (next_fp <= fp) break;
+        fp = next_fp;
+        pc = next_pc;
+    }
+    if (pos < (int)sizeof(msg) - 2) {
+        msg[pos++] = '\n';
+        msg[pos] = '\0';
+    }
+    fprintf(stderr, "%s", msg);
+}
+
+static void *
+pb26_mercury_sampler(void *arg)
+{
+    (void)arg;
+    sleep(4);
+    pb26_sample_main_stack("mercury-stack-4s");
+    sleep(6);
+    pb26_sample_main_stack("mercury-stack-10s");
+    return NULL;
+}
+
 __attribute__((constructor)) static void
 install_mercury(void)
 {
@@ -1056,6 +1782,7 @@ install_mercury(void)
     pthread_t thread;
 
     if (!getprogname() || strcmp(getprogname(), "MercuryPosterExtension")) return;
+    pb26_main_mach_thread = mach_thread_self();
     if (getenv("ANNIBALE_EXT_ENV") == NULL && read_env(EXT_ENV_FILE) > 0) {
         char path[1024];
         uint32_t size = sizeof(path);
@@ -1079,6 +1806,10 @@ install_mercury(void)
     close(ends[1]);
     if (getenv("ANNIBALE_EXT_ENV") != NULL)
         fprintf(stderr, "pb26: started again with the variables of %s\n", EXT_ENV_FILE);
+    pthread_t sampler_tid;
+    if (pthread_create(&sampler_tid, NULL, pb26_mercury_sampler, NULL) == 0) {
+        pthread_detach(sampler_tid);
+    }
 }
 
 
@@ -1121,7 +1852,29 @@ use_png_snapshots(const struct mach_header *header, intptr_t slide)
         (IMP)png_format);
     method_setImplementation(class_getClassMethod(format, sel_registerName("atxWithBlockSize:twiddling:")),
         (IMP)png_format_sized);
-    fprintf(stderr, "pb26: %s writes poster snapshots as PNG\n", getprogname());
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    const char *prog = getprogname();
+    const char *mtl_status = "skip";
+    char mtl_buf[96];
+    if (prog && strcmp(prog, "PosterBoard") != 0 && strstr(prog, "Poster") != NULL) {
+        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+        void *mh = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+        id (*create_dev)(void) = mh ? (id (*)(void))dlsym(mh, "MTLCreateSystemDefaultDevice") : NULL;
+        id dev = create_dev ? create_dev() : nil;
+        if (dev) {
+            id nm = pb26_responds(dev, "name") ? ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("name")) : nil;
+            snprintf(mtl_buf, sizeof(mtl_buf), "%s(%s)", object_getClassName(dev), text_of(nm));
+            mtl_status = mtl_buf;
+            ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName("release"));
+        } else {
+            mtl_status = create_dev ? "nil" : "no-sym";
+        }
+    }
+    fprintf(stderr, "pb26: %s writes poster snapshots as PNG (seed=%s mtl=%s initExt=%s extType=%s argc=%d a1=%s a2=%s)\n",
+        prog ? prog : "?", pb26_seed_status, mtl_status, pb26_initial_ext_type,
+        getenv("EXTENSION_KIT_EXTENSION_TYPE") ? getenv("EXTENSION_KIT_EXTENSION_TYPE") : "(null)",
+        argc, argc > 1 && argv[1] ? argv[1] : "-", argc > 2 && argv[2] ? argv[2] : "-");
 }
 
 __attribute__((constructor)) static void
@@ -1129,3 +1882,78 @@ install_png_snapshots(void)
 {
     _dyld_register_func_for_add_image(use_png_snapshots);
 }
+
+static BOOL
+pb26_is_poster_host_process(void)
+{
+    const char *program = getprogname();
+    if (!program) return NO;
+    return !strcmp(program, "PosterBoard") ||
+        !strcmp(program, "SpringBoard") ||
+        !strcmp(program, "runningboardd") ||
+        !strcmp(program, "extensionkitservice");
+}
+
+static CFTypeRef
+pb26_SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error)
+{
+    CFTypeRef value = SecTaskCopyValueForEntitlement(task, entitlement, error);
+    if (!value && entitlement &&
+        CFStringCompare(entitlement, CFSTR("com.apple.runningboard.extensionkit"), 0) == kCFCompareEqualTo &&
+        pb26_is_poster_host_process() && pb26_recovery_enabled()) {
+        if (error && *error) {
+            CFRelease(*error);
+            *error = NULL;
+        }
+        return kCFBooleanTrue;
+    }
+    if (!value && entitlement &&
+        CFStringCompare(entitlement, CFSTR("com.apple.extensionkit.host.extension-point-identifiers"), 0) == kCFCompareEqualTo &&
+        pb26_is_poster_host_process() && pb26_recovery_enabled()) {
+        if (error && *error) {
+            CFRelease(*error);
+            *error = NULL;
+        }
+        CFStringRef item = CFSTR("com.apple.posterkit.provider");
+        CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, (const void **)&item, 1, &kCFTypeArrayCallBacks);
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) {
+            fprintf(stderr, "pb26 recovery: supplied host extension-point-identifiers via SecTask in %s\n",
+                getprogname() ? getprogname() : "?");
+        }
+        return arr;
+    }
+    return value;
+}
+
+static xpc_object_t
+pb26_xpc_copy_entitlement_for_token(const char *name, const audit_token_t *token)
+{
+    xpc_object_t value = xpc_copy_entitlement_for_token(name, token);
+    if (!value && name &&
+        strcmp(name, "com.apple.runningboard.extensionkit") == 0 &&
+        pb26_is_poster_host_process() && pb26_recovery_enabled()) {
+        return xpc_bool_create(true);
+    }
+    if (!value && name &&
+        strcmp(name, "com.apple.extensionkit.host.extension-point-identifiers") == 0 &&
+        pb26_is_poster_host_process() && pb26_recovery_enabled()) {
+        xpc_object_t arr = xpc_array_create(NULL, 0);
+        if (arr) xpc_array_set_string(arr, XPC_ARRAY_APPEND, "com.apple.posterkit.provider");
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) {
+            fprintf(stderr, "pb26 recovery: supplied host extension-point-identifiers via xpc in %s\n",
+                getprogname() ? getprogname() : "?");
+        }
+        return arr;
+    }
+    return value;
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static struct {
+    const void *replacement;
+    const void *replacee;
+} pb26_entitlement_interpose[] = {
+    { (const void *)pb26_SecTaskCopyValueForEntitlement, (const void *)SecTaskCopyValueForEntitlement },
+    { (const void *)pb26_xpc_copy_entitlement_for_token, (const void *)xpc_copy_entitlement_for_token },
+};

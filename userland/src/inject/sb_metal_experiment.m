@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +15,21 @@
 #include <sys/sysctl.h>
 static id<MTLDevice> held_device;
 static void *baseline_handle;
+static void say_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say_line(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    fputs(buf, stderr);
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    sysctlbyname("kern.annibale.say", NULL, NULL, buf, len + 1);
+}
 static void stage(const char *s) { fprintf(stderr,"sbmetal26: stage=%s\n",s); }
-static BOOL fail(const char *s) { fprintf(stderr,"sbmetal26: registration failed: %s\n",s);return NO; }
+static BOOL fail(const char *s) { say_line("sbmetal26: registration failed: %s\n",s);return NO; }
 static BOOL method_matches(Class cls, BOOL class_method, const char *name, const char *encoding)
 {
     SEL selector = sel_registerName(name);
@@ -33,8 +47,17 @@ static id<MTLDevice> register_device(const char *path, BOOL software)
     id<MTLDevice> before = MTLCreateSystemDefaultDevice();
     fprintf(stderr, "sbmetal26: default_before=%s\n", before ? object_getClassName(before) : "nil");
     if (before) {
+        Class pure_native_cls = objc_getClass("NativeBridgeMetalDevice");
+        if (!pure_native_cls) pure_native_cls = objc_getClass("NativeAdrenoMetalDevice");
         Class native_cls = objc_getClass("AnnibaleMetalDevice");
         Protocol *spi = objc_getProtocol("MTLDeviceSPI");
+        if (pure_native_cls && [before isKindOfClass:pure_native_cls] && spi &&
+            [before conformsToProtocol:spi] && [before conformsToProtocol:@protocol(MTLDevice)]) {
+            const char *dev_name = [before name].UTF8String ?: "nil";
+            say_line("sbmetal26: adopted pure native device=%s name=%s apple3=%d\n",
+                object_getClassName(before), dev_name, [before supportsFamily:MTLGPUFamilyApple3]);
+            return before;
+        }
         if (native_cls && [before isKindOfClass:native_cls] && spi &&
             [before conformsToProtocol:spi] && [before conformsToProtocol:@protocol(MTLDevice)]) {
             SEL mesa_sel = sel_registerName("mesaDevice");

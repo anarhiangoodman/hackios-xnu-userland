@@ -61,7 +61,7 @@ TARGETS = [
             "src/inject/inject_sb26.c", "src/inject/inject_sb26_layers.c",
             "src/inject/inject_sb26_rate.c", "src/inject/inject_posterboard.c",
         ],
-        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Metal", "-lobjc", "-lMobileGestalt"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Metal", "-framework", "Security", "-lobjc", "-lMobileGestalt"],
     },
     {
         "name": "libannibale-sbmetal-experiment.dylib",
