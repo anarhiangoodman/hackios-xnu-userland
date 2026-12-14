@@ -692,12 +692,79 @@ pb26_trace_rb_cfg_ext(id self, SEL selector, id ctx, id *errOut)
     return ok;
 }
 
+static BOOL (*pb26_rb_ent_has)(id, SEL, id);
+static BOOL (*pb26_rb_ent_dom)(id, SEL, unsigned long long);
+static id (*pb26_rb_err_init)(id, SEL, id, long, id);
+
+static BOOL
+pb26_trace_rb_ent_has(id self, SEL selector, id ent)
+{
+    BOOL ok = pb26_rb_ent_has(self, selector, ent);
+    if (!ok && ent) {
+        const char *name = text_of(ent);
+        if (name && (strstr(name, "poster") || strstr(name, "extension") || strstr(name, "launch"))) {
+            BOOL isPosterHost = pb26_rb_ent_has(self, selector, (id)CFSTR("com.apple.runningboard.posterkit.host"));
+            if (isPosterHost) {
+                static unsigned logged;
+                if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
+                    fprintf(stderr, "pb26 RBEntitlements denied: ent=%.100s posterHost=1\n", name);
+                }
+                if (!strcmp(name, "com.apple.extensionkit.host.extension-point-identifiers") ||
+                    !strcmp(name, "com.apple.private.extensionkit.extension-management")) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+static BOOL
+pb26_trace_rb_ent_dom(id self, SEL selector, unsigned long long dom)
+{
+    BOOL ok = pb26_rb_ent_dom(self, selector, dom);
+    if (!ok && pb26_rb_ent_has &&
+        pb26_rb_ent_has(self, sel_registerName("rb_hasEntitlement:"), (id)CFSTR("com.apple.runningboard.posterkit.host"))) {
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
+            fprintf(stderr, "pb26 RBEntitlements dom denied: dom=%#llx posterHost=1\n", dom);
+        }
+    }
+    return ok;
+}
+
+static id
+pb26_trace_rb_err_init(id self, SEL selector, id domain, long code, id userInfo)
+{
+    id err = pb26_rb_err_init(self, selector, domain, code, userInfo);
+    if (domain && code == 1 && strcmp(text_of(domain), "RBSServiceErrorDomain") == 0) {
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 6) {
+            void *frames[12];
+            int n = backtrace(frames, 12);
+            fprintf(stderr, "pb26 rb RBSServiceErrorDomain code=1 info=%.160s stack:", text_of(userInfo));
+            for (int i = 1; i < n; i++) {
+                Dl_info info;
+                if (dladdr(frames[i], &info) && info.dli_fname) {
+                    const char *base = strrchr(info.dli_fname, '/');
+                    fprintf(stderr, " %s+%#lx", base ? base + 1 : info.dli_fname,
+                        (unsigned long)((uintptr_t)frames[i] - (uintptr_t)info.dli_fbase));
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    return err;
+}
+
 static void
 pb26_install_rb_hooks(void)
 {
     Class lm = objc_getClass("RBLaunchManager");
     Class dp = objc_getClass("RBExtensionDataProvider");
     Class cc = objc_getClass("RBConnectionClient");
+    Class re = objc_getClass("RBEntitlements");
+    Class ne = objc_getClass("NSError");
     Method m;
     if (lm && (m = class_getInstanceMethod(lm, sel_registerName("executeLaunchRequest:existingProcess:requestIdentity:withError:"))))
         pb26_rb_exec_launch = (id (*)(id, SEL, id, id, id, id *))method_setImplementation(m, (IMP)pb26_trace_rb_exec_launch);
@@ -707,9 +774,16 @@ pb26_install_rb_hooks(void)
         pb26_rb_has_ent = (BOOL (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_trace_rb_has_ent);
     if (cc && (m = class_getInstanceMethod(cc, sel_registerName("rb_hasEntitlementDomain:"))))
         pb26_rb_has_dom = (BOOL (*)(id, SEL, unsigned long long))method_setImplementation(m, (IMP)pb26_trace_rb_has_dom);
-    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d ent=%d dom=%d)\n",
+    if (re && (m = class_getInstanceMethod(re, sel_registerName("rb_hasEntitlement:"))))
+        pb26_rb_ent_has = (BOOL (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_trace_rb_ent_has);
+    if (re && (m = class_getInstanceMethod(re, sel_registerName("rb_hasEntitlementDomain:"))))
+        pb26_rb_ent_dom = (BOOL (*)(id, SEL, unsigned long long))method_setImplementation(m, (IMP)pb26_trace_rb_ent_dom);
+    if (ne && (m = class_getInstanceMethod(ne, sel_registerName("initWithDomain:code:userInfo:"))))
+        pb26_rb_err_init = (id (*)(id, SEL, id, long, id))method_setImplementation(m, (IMP)pb26_trace_rb_err_init);
+    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d cc=%d/%d re=%d/%d err=%d)\n",
         pb26_rb_exec_launch != NULL, pb26_rb_cfg_ext != NULL,
-        pb26_rb_has_ent != NULL, pb26_rb_has_dom != NULL);
+        pb26_rb_has_ent != NULL, pb26_rb_has_dom != NULL,
+        pb26_rb_ent_has != NULL, pb26_rb_ent_dom != NULL, pb26_rb_err_init != NULL);
 }
 
 __attribute__((constructor)) static void
