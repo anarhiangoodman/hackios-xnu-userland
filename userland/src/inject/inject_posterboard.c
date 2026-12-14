@@ -362,7 +362,8 @@ static void pb26_retry_extensions(void *context)
 }
 static BOOL pb26_recovery_enabled(void)
 {
-    if (!sb26_boot_arg_present("songyuan_poster_recover=1")) return NO;
+    if (!sb26_boot_arg_present("songyuan_poster_recover=1") &&
+        !sb26_boot_arg_present("songyuan_poster_prewarm=1")) return NO;
     Class dict = objc_getClass("NSDictionary");
     id version = ((id (*)(id, SEL, id))objc_msgSend)((id)dict,
         sel_registerName("dictionaryWithContentsOfFile:"), (id)CFSTR("/System/Library/CoreServices/SystemVersion.plist"));
@@ -792,6 +793,13 @@ install_posterboard(void)
 {
     const char *program = getprogname();
     if (!program) return;
+    if (sb26_boot_arg_present("songyuan_poster_prewarm=1")) {
+        if (!strcmp(program, "SpringBoard") && pb26_recovery_enabled()) {
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC),
+                dispatch_get_main_queue(), NULL, pb26_prewarm);
+        }
+        if (strcmp(program, "PosterBoard")) return;
+    }
     if (!strcmp(program, "runningboardd")) {
         if (pb26_recovery_enabled()) {
             pb26_install_query_fallback();
@@ -814,7 +822,7 @@ install_posterboard(void)
         return;
     }
     if (strcmp(program, "PosterBoard")) return;
-    if (pb26_recovery_enabled()) {
+    if (pb26_recovery_enabled() && !sb26_boot_arg_present("songyuan_poster_prewarm=1")) {
         pb26_install_query_fallback();
         pb26_schedule_retry(0);
         fprintf(stderr, "pb26 recovery: bounded native provider and empty lock role recovery enabled for 23G90\n");
