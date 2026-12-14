@@ -401,9 +401,7 @@ pb26_prewarm(void *context)
     });
 }
 
-/* Trace ExtensionKit queries executed by PosterBoard without mutating results. */
-
-static id (*pb26_execute_queries)(id, SEL, id);
+/* ExtensionKit query fallback when in-process discovery omits posterkit.provider. */
 
 static id
 pb26_ls_fallback_identities(id query, id point)
@@ -446,28 +444,119 @@ pb26_ls_fallback_identities(id query, id point)
 }
 
 static id
+pb26_ls_fallback_for_queries(id queries)
+{
+    id first = pb26_responds(queries, "firstObject") ?
+        ((id (*)(id, SEL))objc_msgSend)(queries, sel_registerName("firstObject")) : nil;
+    id point = first && pb26_responds(first, "extensionPointIdentifier") ?
+        ((id (*)(id, SEL))objc_msgSend)(first, sel_registerName("extensionPointIdentifier")) : nil;
+    if (!first || !point) return nil;
+    id fallback = pb26_ls_fallback_identities(first, point);
+    unsigned long fbCount = pb26_responds(fallback, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(fallback, sel_registerName("count")) : 0;
+    if (fbCount > 0) {
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 12) {
+            fprintf(stderr, "pb26 recovery: LS fallback supplied %lu identities for %.100s\n", fbCount, text_of(point));
+        }
+        return fallback;
+    }
+    return nil;
+}
+
+static id (*pb26_execute_queries)(id, SEL, id);
+static id (*pb26_execute_query)(id, SEL, id);
+static void (*pb26_execute_queries_cb)(id, SEL, id, void (^)(id));
+static void (*pb26_execute_query_cb)(id, SEL, id, void (^)(id));
+static id (*pb26_inst_identities)(id, SEL);
+static id (*pb26_inst_extensions)(id, SEL);
+
+static id
 pb26_trace_queries(id self, SEL selector, id queries)
 {
     id result = pb26_execute_queries(self, selector, queries);
     unsigned long count = pb26_responds(result, "count") ?
         ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
-    id first = pb26_responds(queries, "firstObject") ?
-        ((id (*)(id, SEL))objc_msgSend)(queries, sel_registerName("firstObject")) : nil;
-    id point = first && pb26_responds(first, "extensionPointIdentifier") ?
-        ((id (*)(id, SEL))objc_msgSend)(first, sel_registerName("extensionPointIdentifier")) : nil;
-    if (count == 0 && first && point) {
-        id fallback = pb26_ls_fallback_identities(first, point);
-        unsigned long fbCount = pb26_responds(fallback, "count") ?
-            ((unsigned long (*)(id, SEL))objc_msgSend)(fallback, sel_registerName("count")) : 0;
-        if (fbCount > 0) {
-            result = fallback;
-            count = fbCount;
-            fprintf(stderr, "pb26 recovery: LS fallback supplied %lu identities for %.100s\n", count, text_of(point));
-        }
+    if (count == 0) {
+        id fb = pb26_ls_fallback_for_queries(queries);
+        if (fb) return fb;
     }
-    static unsigned traced;
-    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8 && first) {
-        fprintf(stderr, "pb26 recovery: ExtensionKit point %.100s result count=%lu\n", text_of(point), count);
+    return result;
+}
+
+static id
+pb26_trace_query(id self, SEL selector, id query)
+{
+    id result = pb26_execute_query(self, selector, query);
+    unsigned long count = pb26_responds(result, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+    if (count == 0 && query) {
+        id point = pb26_responds(query, "extensionPointIdentifier") ?
+            ((id (*)(id, SEL))objc_msgSend)(query, sel_registerName("extensionPointIdentifier")) : nil;
+        id fb = point ? pb26_ls_fallback_identities(query, point) : nil;
+        if (fb && ((unsigned long (*)(id, SEL))objc_msgSend)(fb, sel_registerName("count")) > 0) return fb;
+    }
+    return result;
+}
+
+static void
+pb26_trace_queries_cb(id self, SEL selector, id queries, void (^cb)(id))
+{
+    id qcopy = queries ? ((id (*)(id, SEL))objc_msgSend)(queries, sel_registerName("retain")) : nil;
+    pb26_execute_queries_cb(self, selector, queries, ^(id result) {
+        unsigned long count = pb26_responds(result, "count") ?
+            ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+        if (count == 0 && qcopy) {
+            id fb = pb26_ls_fallback_for_queries(qcopy);
+            if (fb) result = fb;
+        }
+        if (qcopy) ((void (*)(id, SEL))objc_msgSend)(qcopy, sel_registerName("release"));
+        if (cb) cb(result);
+    });
+}
+
+static void
+pb26_trace_query_cb(id self, SEL selector, id query, void (^cb)(id))
+{
+    id qcopy = query ? ((id (*)(id, SEL))objc_msgSend)(query, sel_registerName("retain")) : nil;
+    pb26_execute_query_cb(self, selector, query, ^(id result) {
+        unsigned long count = pb26_responds(result, "count") ?
+            ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+        if (count == 0 && qcopy) {
+            id point = pb26_responds(qcopy, "extensionPointIdentifier") ?
+                ((id (*)(id, SEL))objc_msgSend)(qcopy, sel_registerName("extensionPointIdentifier")) : nil;
+            id fb = point ? pb26_ls_fallback_identities(qcopy, point) : nil;
+            if (fb && ((unsigned long (*)(id, SEL))objc_msgSend)(fb, sel_registerName("count")) > 0) result = fb;
+        }
+        if (qcopy) ((void (*)(id, SEL))objc_msgSend)(qcopy, sel_registerName("release"));
+        if (cb) cb(result);
+    });
+}
+
+static id
+pb26_trace_inst_identities(id self, SEL selector)
+{
+    id result = pb26_inst_identities(self, selector);
+    unsigned long count = pb26_responds(result, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+    if (count == 0 && pb26_responds(self, "queries")) {
+        id qs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("queries"));
+        id fb = pb26_ls_fallback_for_queries(qs);
+        if (fb) return fb;
+    }
+    return result;
+}
+
+static id
+pb26_trace_inst_extensions(id self, SEL selector)
+{
+    id result = pb26_inst_extensions(self, selector);
+    unsigned long count = pb26_responds(result, "count") ?
+        ((unsigned long (*)(id, SEL))objc_msgSend)(result, sel_registerName("count")) : 0;
+    if (count == 0 && pb26_responds(self, "queries")) {
+        id qs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("queries"));
+        id fb = pb26_ls_fallback_for_queries(qs);
+        if (fb) return fb;
     }
     return result;
 }
@@ -476,18 +565,22 @@ static void
 pb26_install_query_fallback(void)
 {
     Class controller = objc_getClass("_EXQueryController");
-    Method method = controller ? class_getClassMethod(controller, sel_registerName("executeQueries:")) : NULL;
-    char result[8] = "";
-    char argument[8] = "";
-    if (method) {
-        method_getReturnType(method, result, sizeof(result));
-        method_getArgumentType(method, 2, argument, sizeof(argument));
-    }
-    if (method && method_getNumberOfArguments(method) == 3 && result[0] == '@' && argument[0] == '@') {
-        pb26_execute_queries = (id (*)(id, SEL, id))method_setImplementation(method, (IMP)pb26_trace_queries);
-    }
-    fprintf(stderr, "pb26 recovery: ExtensionKit query trace %s\n",
-        pb26_execute_queries ? "installed" : "unavailable");
+    if (!controller) return;
+    Method m;
+    if ((m = class_getClassMethod(controller, sel_registerName("executeQueries:"))))
+        pb26_execute_queries = (id (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_trace_queries);
+    if ((m = class_getClassMethod(controller, sel_registerName("executeQuery:"))))
+        pb26_execute_query = (id (*)(id, SEL, id))method_setImplementation(m, (IMP)pb26_trace_query);
+    if ((m = class_getClassMethod(controller, sel_registerName("executeQueries:completionHandler:"))))
+        pb26_execute_queries_cb = (void (*)(id, SEL, id, void (^)(id)))method_setImplementation(m, (IMP)pb26_trace_queries_cb);
+    if ((m = class_getClassMethod(controller, sel_registerName("executeQuery:completionHandler:"))))
+        pb26_execute_query_cb = (void (*)(id, SEL, id, void (^)(id)))method_setImplementation(m, (IMP)pb26_trace_query_cb);
+    if ((m = class_getInstanceMethod(controller, sel_registerName("extensionIdentities"))))
+        pb26_inst_identities = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_inst_identities);
+    if ((m = class_getInstanceMethod(controller, sel_registerName("extensions"))))
+        pb26_inst_extensions = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_inst_extensions);
+    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed (cls=%d inst=%d)\n",
+        pb26_execute_queries != NULL, pb26_inst_identities != NULL);
 }
 
 __attribute__((constructor)) static void
