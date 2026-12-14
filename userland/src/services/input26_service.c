@@ -822,15 +822,7 @@ input_run(void)
 					fingers[i].state = ANN_FINGER_IDLE;
 				}
 			}
-			if (mode_low == TOUCH_MODE_WAKE && t.type == ANNIBALE_TOUCH_DOWN) {
-				struct annibale_touch press = {
-					.time = t.time, .type = ANNIBALE_BUTTON_DOWN, .finger = ANNIBALE_BUTTON_LOCK
-				};
-				send_button(buttons, &press);
-				press.type = ANNIBALE_BUTTON_UP;
-				send_button(buttons, &press);
-				fingers[t.finger].state = ANN_FINGER_WAKE_SWALLOWED;
-			} else if (t.type == ANNIBALE_TOUCH_UP) {
+			if (t.type == ANNIBALE_TOUCH_UP) {
 				fingers[t.finger].state = ANN_FINGER_IDLE;
 			}
 		} else if (fingers[t.finger].state == ANN_FINGER_WAKE_SWALLOWED && t.type != ANNIBALE_TOUCH_DOWN) {
