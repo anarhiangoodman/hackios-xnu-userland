@@ -314,30 +314,6 @@ static void pb26_seed_empty_lock_role(id store)
 
 static void pb26_retry_extensions(void *context);
 
-static void pb26_observe_provider(void *context)
-{
-    (void)context;
-    Class glue = objc_getClass("PBFPosterExtensionDataStoreXPCServiceGlue");
-    if (!pb26_responds((id)glue, "sharedInstance")) {
-        fprintf(stderr, "pb26 diagnostic: PosterBoard store service unavailable\n");
-        return;
-    }
-    id shared = ((id (*)(id, SEL))objc_msgSend)((id)glue, sel_registerName("sharedInstance"));
-    if (!pb26_responds(shared, "_dataStoreWithError:")) return;
-    id error = nil;
-    id store = ((id (*)(id, SEL, id *))objc_msgSend)(shared, sel_registerName("_dataStoreWithError:"), &error);
-    if (!pb26_responds(store, "extensionProvider") || !pb26_responds(store, "knownExtensions")) {
-        fprintf(stderr, "pb26 diagnostic: PosterBoard store unavailable, error %.200s\n", text_of(error));
-        return;
-    }
-    id provider = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("extensionProvider"));
-    id known = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("knownExtensions"));
-    unsigned long count = pb26_responds(known, "count") ?
-        ((unsigned long (*)(id, SEL))objc_msgSend)(known, sel_registerName("count")) : 0;
-    fprintf(stderr, "pb26 diagnostic: PosterBoard provider=%s known extensions=%lu\n",
-        provider ? class_getName(object_getClass(provider)) : "nil", count);
-}
-
 static void pb26_schedule_retry(unsigned attempt)
 {
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
@@ -369,7 +345,8 @@ static void pb26_retry_extensions(void *context)
         ((unsigned long (*)(id, SEL))objc_msgSend)(known, sel_registerName("count")) : 0;
     fprintf(stderr, "pb26 recovery: attempt %u known extensions %lu\n", attempt, count);
     if (count) {
-        pb26_seed_empty_lock_role(store);
+        if (!sb26_boot_arg_present("songyuan_poster_prewarm=1"))
+            pb26_seed_empty_lock_role(store);
         return;
     }
     if (attempt >= 3 || !pb26_responds(store, "updateExtensionsAndNotifyWhenComplete:")) return;
@@ -824,8 +801,7 @@ install_posterboard(void)
         }
         if (strcmp(program, "PosterBoard")) return;
         if (pb26_recovery_enabled()) {
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC),
-                dispatch_get_main_queue(), NULL, pb26_observe_provider);
+            pb26_schedule_retry(0);
         }
     }
     if (!strcmp(program, "runningboardd")) {
