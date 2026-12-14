@@ -622,6 +622,52 @@ pb26_install_query_fallback(void)
         pb26_execute_queries != NULL, pb26_inst_identities != NULL, pb26_req_host_ent != NULL);
 }
 
+static id (*pb26_rb_exec_launch)(id, SEL, id, id, id, id *);
+static BOOL (*pb26_rb_cfg_ext)(id, SEL, id, id *);
+
+static id
+pb26_trace_rb_exec_launch(id self, SEL selector, id req, id existing, id reqId, id *errOut)
+{
+    id res = pb26_rb_exec_launch(self, selector, req, existing, reqId, errOut);
+    if (!res && errOut && *errOut) {
+        const char *desc = text_of(*errOut);
+        if (desc && (strstr(desc, "not authorized") || strstr(desc, "poster") || strstr(desc, "Poster"))) {
+            static unsigned logged;
+            if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 12) {
+                fprintf(stderr, "pb26 rb launch failed: req=%.120s err=%.200s\n", text_of(req), desc);
+            }
+        }
+    }
+    return res;
+}
+
+static BOOL
+pb26_trace_rb_cfg_ext(id self, SEL selector, id ctx, id *errOut)
+{
+    BOOL ok = pb26_rb_cfg_ext(self, selector, ctx, errOut);
+    if (!ok && errOut && *errOut) {
+        static unsigned logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 12) {
+            fprintf(stderr, "pb26 rb ext cfg failed: ctx=%.120s err=%.200s\n", text_of(ctx), text_of(*errOut));
+        }
+    }
+    return ok;
+}
+
+static void
+pb26_install_rb_hooks(void)
+{
+    Class lm = objc_getClass("RBLaunchManager");
+    Class dp = objc_getClass("RBExtensionDataProvider");
+    Method m;
+    if (lm && (m = class_getInstanceMethod(lm, sel_registerName("executeLaunchRequest:existingProcess:requestIdentity:withError:"))))
+        pb26_rb_exec_launch = (id (*)(id, SEL, id, id, id, id *))method_setImplementation(m, (IMP)pb26_trace_rb_exec_launch);
+    if (dp && (m = class_getInstanceMethod(dp, sel_registerName("configureLaunchContext:error:"))))
+        pb26_rb_cfg_ext = (BOOL (*)(id, SEL, id, id *))method_setImplementation(m, (IMP)pb26_trace_rb_cfg_ext);
+    fprintf(stderr, "pb26 recovery: runningboardd hooks installed (lm=%d dp=%d)\n",
+        pb26_rb_exec_launch != NULL, pb26_rb_cfg_ext != NULL);
+}
+
 __attribute__((constructor)) static void
 install_posterboard(void)
 {
@@ -630,6 +676,7 @@ install_posterboard(void)
     if (!strcmp(program, "runningboardd")) {
         if (pb26_recovery_enabled()) {
             pb26_install_query_fallback();
+            pb26_install_rb_hooks();
         }
         return;
     }
