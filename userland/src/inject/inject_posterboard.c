@@ -799,6 +799,12 @@ install_posterboard(void)
         }
         return;
     }
+    if (!strcmp(program, "extensionkitservice")) {
+        if (pb26_recovery_enabled()) {
+            pb26_install_query_fallback();
+        }
+        return;
+    }
     if (!strcmp(program, "SpringBoard")) {
         if (pb26_recovery_enabled()) {
             pb26_install_query_fallback();
