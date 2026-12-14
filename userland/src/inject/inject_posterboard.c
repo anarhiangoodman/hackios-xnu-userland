@@ -596,6 +596,9 @@ pb26_trace_inst_extensions(id self, SEL selector)
 static void
 pb26_install_query_fallback(void)
 {
+    if (!objc_getClass("_EXExtensionIdentity")) {
+        dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_LAZY);
+    }
     Class controller = objc_getClass("_EXQueryController");
     if (!controller) return;
     Method m;
@@ -614,7 +617,8 @@ pb26_install_query_fallback(void)
     Class idCls = objc_getClass("_EXExtensionIdentity");
     if (idCls && (m = class_getInstanceMethod(idCls, sel_registerName("requiredHostEntitlements"))))
         pb26_req_host_ent = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_req_host_ent);
-    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed (cls=%d inst=%d req=%d)\n",
+    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed in %s (cls=%d inst=%d req=%d)\n",
+        getprogname() ? getprogname() : "?",
         pb26_execute_queries != NULL, pb26_inst_identities != NULL, pb26_req_host_ent != NULL);
 }
 
@@ -623,6 +627,12 @@ install_posterboard(void)
 {
     const char *program = getprogname();
     if (!program) return;
+    if (!strcmp(program, "runningboardd")) {
+        if (pb26_recovery_enabled()) {
+            pb26_install_query_fallback();
+        }
+        return;
+    }
     if (!strcmp(program, "SpringBoard")) {
         if (pb26_recovery_enabled()) {
             pb26_install_query_fallback();
