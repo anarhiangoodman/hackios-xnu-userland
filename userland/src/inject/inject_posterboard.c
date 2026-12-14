@@ -470,35 +470,37 @@ static void (*pb26_execute_queries_cb)(id, SEL, id, void (^)(id));
 static void (*pb26_execute_query_cb)(id, SEL, id, void (^)(id));
 static id (*pb26_inst_identities)(id, SEL);
 static id (*pb26_inst_extensions)(id, SEL);
-static id (*pb26_ext_point_config)(id, SEL);
-static id pb26_cached_poster_cfg;
+static id (*pb26_req_host_ent)(id, SEL);
+static id pb26_cached_poster_req;
 
 static id
-pb26_trace_ext_point_config(id self, SEL selector)
+pb26_trace_req_host_ent(id self, SEL selector)
 {
-    id cfg = pb26_ext_point_config(self, selector);
-    if (cfg) return cfg;
     id point = pb26_responds(self, "extensionPointIdentifier") ?
         ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("extensionPointIdentifier")) : nil;
-    if (!point || strcmp(text_of(point), "com.apple.posterkit.provider") != 0) return nil;
-    if (!pb26_cached_poster_cfg) {
-        Class epCls = objc_getClass("LSExtensionPointRecord");
-        id err = nil;
-        id ep = epCls ? ((id (*)(id, SEL, id, unsigned int, id *))objc_msgSend)(
-            ((id (*)(id, SEL))objc_msgSend)((id)epCls, sel_registerName("alloc")),
-            sel_registerName("initWithIdentifier:platform:error:"), point, 2u, &err) : nil;
-        id sdk = ep ? ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("SDKDictionary")) : nil;
-        id raw = sdk && pb26_responds(sdk, "_expensiveDictionaryRepresentation") ?
-            ((id (*)(id, SEL))objc_msgSend)(sdk, sel_registerName("_expensiveDictionaryRepresentation")) : sdk;
-        id exCfg = raw && pb26_responds(raw, "objectForKey:") ?
-            ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("objectForKey:"), (id)CFSTR("EXExtensionPointConfiguration")) : nil;
-        if (exCfg) {
-            pb26_cached_poster_cfg = ((id (*)(id, SEL))objc_msgSend)(exCfg, sel_registerName("retain"));
-            fprintf(stderr, "pb26 recovery: loaded EXExtensionPointConfiguration for com.apple.posterkit.provider\n");
+    if (point && strcmp(text_of(point), "com.apple.posterkit.provider") == 0) {
+        if (!pb26_cached_poster_req) {
+            Class epCls = objc_getClass("LSExtensionPointRecord");
+            id err = nil;
+            id ep = epCls ? ((id (*)(id, SEL, id, unsigned int, id *))objc_msgSend)(
+                ((id (*)(id, SEL))objc_msgSend)((id)epCls, sel_registerName("alloc")),
+                sel_registerName("initWithIdentifier:platform:error:"), point, 2u, &err) : nil;
+            id sdk = ep ? ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("SDKDictionary")) : nil;
+            id raw = sdk && pb26_responds(sdk, "_expensiveDictionaryRepresentation") ?
+                ((id (*)(id, SEL))objc_msgSend)(sdk, sel_registerName("_expensiveDictionaryRepresentation")) : sdk;
+            id exCfg = raw && pb26_responds(raw, "objectForKey:") ?
+                ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("objectForKey:"), (id)CFSTR("EXExtensionPointConfiguration")) : nil;
+            id req = exCfg && pb26_responds(exCfg, "objectForKey:") ?
+                ((id (*)(id, SEL, id))objc_msgSend)(exCfg, sel_registerName("objectForKey:"), (id)CFSTR("EXRequiredEntitlements")) : nil;
+            if (req) {
+                pb26_cached_poster_req = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("retain"));
+                fprintf(stderr, "pb26 recovery: loaded EXRequiredEntitlements for com.apple.posterkit.provider\n");
+            }
+            if (ep) ((void (*)(id, SEL))objc_msgSend)(ep, sel_registerName("release"));
         }
-        if (ep) ((void (*)(id, SEL))objc_msgSend)(ep, sel_registerName("release"));
+        if (pb26_cached_poster_req) return pb26_cached_poster_req;
     }
-    return pb26_cached_poster_cfg;
+    return pb26_req_host_ent(self, selector);
 }
 
 static id
@@ -610,10 +612,10 @@ pb26_install_query_fallback(void)
     if ((m = class_getInstanceMethod(controller, sel_registerName("extensions"))))
         pb26_inst_extensions = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_inst_extensions);
     Class idCls = objc_getClass("_EXExtensionIdentity");
-    if (idCls && (m = class_getInstanceMethod(idCls, sel_registerName("extensionPointConfiguration"))))
-        pb26_ext_point_config = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_ext_point_config);
-    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed (cls=%d inst=%d cfg=%d)\n",
-        pb26_execute_queries != NULL, pb26_inst_identities != NULL, pb26_ext_point_config != NULL);
+    if (idCls && (m = class_getInstanceMethod(idCls, sel_registerName("requiredHostEntitlements"))))
+        pb26_req_host_ent = (id (*)(id, SEL))method_setImplementation(m, (IMP)pb26_trace_req_host_ent);
+    fprintf(stderr, "pb26 recovery: ExtensionKit query fallback installed (cls=%d inst=%d req=%d)\n",
+        pb26_execute_queries != NULL, pb26_inst_identities != NULL, pb26_req_host_ent != NULL);
 }
 
 __attribute__((constructor)) static void
