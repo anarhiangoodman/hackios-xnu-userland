@@ -472,32 +472,40 @@ pb26_trace_queries(id self, SEL selector, id queries)
     return result;
 }
 
+static void
+pb26_install_query_fallback(void)
+{
+    Class controller = objc_getClass("_EXQueryController");
+    Method method = controller ? class_getClassMethod(controller, sel_registerName("executeQueries:")) : NULL;
+    char result[8] = "";
+    char argument[8] = "";
+    if (method) {
+        method_getReturnType(method, result, sizeof(result));
+        method_getArgumentType(method, 2, argument, sizeof(argument));
+    }
+    if (method && method_getNumberOfArguments(method) == 3 && result[0] == '@' && argument[0] == '@') {
+        pb26_execute_queries = (id (*)(id, SEL, id))method_setImplementation(method, (IMP)pb26_trace_queries);
+    }
+    fprintf(stderr, "pb26 recovery: ExtensionKit query trace %s\n",
+        pb26_execute_queries ? "installed" : "unavailable");
+}
+
 __attribute__((constructor)) static void
 install_posterboard(void)
 {
     const char *program = getprogname();
     if (!program) return;
     if (!strcmp(program, "SpringBoard")) {
-        if (pb26_recovery_enabled())
+        if (pb26_recovery_enabled()) {
+            pb26_install_query_fallback();
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC),
                 dispatch_get_main_queue(), NULL, pb26_prewarm);
+        }
         return;
     }
     if (strcmp(program, "PosterBoard")) return;
     if (pb26_recovery_enabled()) {
-        Class controller = objc_getClass("_EXQueryController");
-        Method method = controller ? class_getClassMethod(controller, sel_registerName("executeQueries:")) : NULL;
-        char result[8] = "";
-        char argument[8] = "";
-        if (method) {
-            method_getReturnType(method, result, sizeof(result));
-            method_getArgumentType(method, 2, argument, sizeof(argument));
-        }
-        if (method && method_getNumberOfArguments(method) == 3 && result[0] == '@' && argument[0] == '@') {
-            pb26_execute_queries = (id (*)(id, SEL, id))method_setImplementation(method, (IMP)pb26_trace_queries);
-        }
-        fprintf(stderr, "pb26 recovery: ExtensionKit query trace %s\n",
-            pb26_execute_queries ? "installed" : "unavailable");
+        pb26_install_query_fallback();
         pb26_schedule_retry(0);
         fprintf(stderr, "pb26 recovery: bounded native provider and empty lock role recovery enabled for 23G90\n");
     }
