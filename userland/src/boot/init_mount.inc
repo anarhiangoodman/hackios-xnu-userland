@@ -229,7 +229,7 @@ static void
 launchservices_rebuild_once(void)
 {
 #ifdef SONGYUAN_PORT
-	static const char marker[] = "/private/var/db/.songyuan-ls-mi-v1";
+	static const char marker[] = "/private/var/db/.songyuan-ls-installd-v2";
 #else
 	static const char marker[] = "/private/var/db/.annibale-cryptex-grafted";
 #endif
@@ -379,6 +379,22 @@ mount_writable(void)
         chmod("/private/var/Keychains",0755)!=0)) {
         printf("Keychains ownership repair failed: %s\n",strerror(errno));
         return 0;
+    }
+    /* Stock 23G90 /private/var/installd is _installd (uid 33, gid 33, mode 0755). */
+    (void)mkdir("/private/var/installd", 0755);
+    (void)chown("/private/var/installd", 33, 33);
+    (void)chmod("/private/var/installd", 0755);
+    (void)mkdir("/private/var/installd/Library", 0755);
+    (void)chown("/private/var/installd/Library", 33, 33);
+    (void)chmod("/private/var/installd/Library", 0755);
+    {
+        static const char *const cdirs[] = {
+            "/private/var/containers", "/private/var/containers/Data",
+            "/private/var/containers/Shared", "/private/var/containers/Bundle"
+        };
+        for (unsigned i = 0; i < sizeof(cdirs) / sizeof(cdirs[0]); i++) {
+            (void)mkdir(cdirs[i], 0755);
+        }
     }
 #endif
 	/*
